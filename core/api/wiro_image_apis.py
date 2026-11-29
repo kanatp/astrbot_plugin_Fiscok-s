@@ -334,7 +334,8 @@ async def _generate_via_rest(
                 return None
 
             urls: List[str] = []
-            _collect_image_urls(task, urls)
+            # 只从 outputs 取结果；parameters 会回显输入图片（参考图）的 URL，不能扫
+            _collect_image_urls(task.get('outputs') or [], urls)
             if not urls:
                 logger.warning(
                     f"[Fiscok's][image] Wiro 未返回图片: {json.dumps(task, ensure_ascii=False)[:300]}"
