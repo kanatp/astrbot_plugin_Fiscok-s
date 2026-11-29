@@ -115,7 +115,7 @@
         "description": "Wiro 模型 slug（owner/model 小写格式）",
         "type": "string",
         "default": "bytedance/seedream-5-5",
-        "hint": "例如 bytedance/seedream-5-5、bytedance/seedream-5-5-uncensored-advanced、google/nano-banana-2；可在 Wiro 模型页确认确切 slug；留空则不启用"
+        "hint": "必须带 owner 段，如 bytedance/seedream-5-5-uncensored-advanced；缺斜杠会返回 404；可在 Wiro 模型页确认确切 slug；留空则不启用"
       },
       "params": {
         "description": "额外模型参数（JSON 对象，会与 prompt 合并后随请求发送）",

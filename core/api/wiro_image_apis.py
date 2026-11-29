@@ -267,7 +267,8 @@ async def _generate_via_rest(
                     body = await response.text()
                     if response.status != 200:
                         logger.warning(
-                            f"[Fiscok's][image] Wiro Run 返回 {response.status}: {body[:300]}"
+                            f"[Fiscok's][image] Wiro Run 返回 {response.status} "
+                            f"({base}/Run/{model}): {body[:300]}"
                         )
                         return None
             else:
@@ -277,7 +278,8 @@ async def _generate_via_rest(
                     body = await response.text()
                     if response.status != 200:
                         logger.warning(
-                            f"[Fiscok's][image] Wiro Run 返回 {response.status}: {body[:300]}"
+                            f"[Fiscok's][image] Wiro Run 返回 {response.status} "
+                            f"({base}/Run/{model}): {body[:300]}"
                         )
                         return None
 
@@ -369,10 +371,17 @@ async def generate_image(
             reference_param_type / api_base / wiro_api_key / wiro_api_secret /
             wiro_auth_mode
     """
-    model = str(config.get('model') or '').strip()
+    model = str(config.get('model') or '').strip().strip('/')
     prompt = str(prompt or '').strip()
     if not model or not prompt:
         logger.warning("[Fiscok's][image] 生图配置不完整（model/画面描述为空），跳过")
+        return None
+
+    if '/' not in model:
+        logger.warning(
+            f"[Fiscok's][image] model 需为 owner/model 格式（如 "
+            f"bytedance/seedream-5-5-uncensored-advanced），当前为 {model!r}，已跳过"
+        )
         return None
 
     if not str(config.get('wiro_api_key') or '').strip():
