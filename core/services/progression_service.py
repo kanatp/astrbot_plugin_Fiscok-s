@@ -1,16 +1,23 @@
 """
-话题自动行进服务 (TopicProgressionService)
+话题自动行进服务 (TopicProgressionService) - v2.0 拟人化状态机增强版
 
-实现功能：
-1. 自主连续任务推进：模型自行规划下一步并在末尾输出 [CONTINUE: 下一步]，引擎自动延迟发起下一轮请求，连续发送；
-2. 用户插话合并与倒计时重置：在等待发送下一阶段期间，若用户发言，合并用户提问并重置等待时间，在下一轮中优先解答再推进；
-3. 随时终止保障：检测到用户说“停止/别讲了/打住”等意图时安全退出；
+核心升级：
+1. 三态自主状态机：
+   - [CONTINUE: 下一步]：单向连续推进（故事讲述、长篇推演、工作汇报），5秒后自动发起下一轮；
+   - [WAIT: 期待用户行动]：交互式多步任务（如健身打卡、辅导教学），交待完本阶段后安静等待用户在现实中行动，
+     不进行无意义的主动轰炸；用户发来消息后携期待上下文接续推进；
+   - [DONE]：任务圆满收尾。
+2. 全量继承角色人设与情感羁绊：
+   推进请求不再使用空白系统提示词，完整注入原生人设基线、自我设定、隔离情绪与四阶羁绊指南，
+   杜绝模型退化为冰冷机器人的“元提示词失控”。
+3. 元状态旁白自语过滤（Meta-hallucination Filter）：
+   自动检测并滤除类似“（当前阶段输出）”、“（静默监听持续中...）”等内部状态机自语，
+   若整轮无实际聊天内容则静默挂起，绝不将系统旁白发给用户。
 4. 严格规范的日志追踪：
    - ［log］开启了持续进行任务
    - ［log］在发送下一任务前等待中
    - ［log］收到用户信息，重置等待时间
    - ［log］下一请求已发送
-   - ［log］在发送下一任务前等待中
    - ［log］模型判断任务完成（注：用户终止也输出这个）
 """
 from __future__ import annotations
@@ -18,15 +25,24 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Plain
 from ..api.provider_utils import get_aux_provider
 
-_PROGRESSION_TAG_RE = re.compile(r'\[(CONTINUE\s*:[^\]]*|DONE)\]', re.IGNORECASE)
+_PROGRESSION_TAG_RE = re.compile(
+    r'\[(CONTINUE\s*:[^\]]*|WAIT\s*:[^\]]*|PAUSE\s*:[^\]]*|DONE)\]',
+    re.IGNORECASE,
+)
 _DEFAULT_STOP_WORDS = ("停止", "停下", "别讲了", "闭嘴", "打住", "结束任务", "不用说了", "不用讲了", "退下")
+
+# 过滤模型在纠结静默时脑补的系统元状态旁白（如中文或英文括号包裹的系统声明）
+_META_HALLUCINATION_RE = re.compile(
+    r'^[（\(].*?(?:当前阶段|静默监听|无新输入|等待用户|维持纯被动|无新消息产出|被动响应|系统状态|思考过程|监听持续).*?[）\)]\s*$',
+    re.MULTILINE | re.IGNORECASE,
+)
 
 
 class ProgressionSession:
@@ -54,6 +70,8 @@ class ProgressionSession:
         self.llm_provider_id = llm_provider_id
         self.pending_user_messages: List[str] = []
         self.timer_task: Optional[asyncio.Task] = None
+        self.state = "continue"  # "continue" (主动倒计时) 或 "wait_user" (安静等待用户发来新消息)
+        self.wait_expectation: str = ""
         self.is_waiting: bool = False
         self.is_active: bool = True
         self.started_at: float = time.time()
@@ -66,7 +84,6 @@ class TopicProgressionService:
         self._sessions: Dict[str, ProgressionSession] = {}
 
     def is_active(self, umo: str) -> bool:
-        """检查当前会话是否有正在进行的持续任务"""
         session = self._sessions.get(umo)
         return bool(session and session.is_active)
 
@@ -74,7 +91,6 @@ class TopicProgressionService:
         return self._sessions.get(umo)
 
     def get_all_active_sessions(self) -> List[Dict[str, Any]]:
-        """获取所有正在运行的任务状态信息，供 WebUI 或管理指令查询"""
         result = []
         for umo, s in self._sessions.items():
             if s.is_active:
@@ -84,6 +100,8 @@ class TopicProgressionService:
                     "nickname": s.nickname,
                     "task_goal": s.task_goal,
                     "next_step": s.next_step,
+                    "state": s.state,
+                    "wait_expectation": s.wait_expectation,
                     "round": s.round,
                     "max_rounds": s.max_rounds,
                     "is_waiting": s.is_waiting,
@@ -93,7 +111,6 @@ class TopicProgressionService:
         return result
 
     def stop_session(self, umo: str, reason: str = "") -> bool:
-        """终止并清理指定会话的自动行进任务"""
         session = self._sessions.pop(umo, None)
         if not session:
             return False
@@ -107,31 +124,40 @@ class TopicProgressionService:
         logger.info(f"[Fiscok's][progression] ［log］模型判断任务完成{log_reason}")
         return True
 
-    def check_and_strip_tags(self, text: str) -> tuple[str, Optional[str], bool]:
+    def check_and_strip_tags(self, text: str) -> Tuple[str, Optional[str], Optional[str], bool]:
         """
-        从文本中检查并裁剪连续控制标记。
-        :return: (clean_text, next_step, is_done)
+        从文本中检查并裁剪三态控制标记，同时过滤元状态自语。
+        :return: (clean_text, next_step, wait_expectation, is_done)
         """
         if not text:
-            return text, None, False
+            return text, None, None, False
 
         match = _PROGRESSION_TAG_RE.search(text)
-        if not match:
-            return text, None, False
+        tag_type = None
+        tag_val = None
 
-        raw_tag = match.group(1).strip()
-        clean_text = _PROGRESSION_TAG_RE.sub('', text).strip()
-        clean_text = re.sub(r'\n{3,}', '\n\n', clean_text)
+        if match:
+            raw_tag = match.group(1).strip()
+            text = _PROGRESSION_TAG_RE.sub('', text).strip()
+            if raw_tag.upper() == "DONE":
+                tag_type = "DONE"
+            elif ":" in raw_tag:
+                kind, val = raw_tag.split(":", 1)
+                tag_type = kind.strip().upper()
+                tag_val = val.strip()
 
-        if raw_tag.upper() == "DONE":
-            return clean_text, None, True
+        # 过滤模型可能产生的元状态旁白（如“（当前阶段输出）”、“（静默监听...）”）
+        clean_text = _META_HALLUCINATION_RE.sub('', text).strip()
+        clean_text = re.sub(r'\n{3,}', '\n\n', clean_text).strip()
 
-        if raw_tag.upper().startswith("CONTINUE"):
-            parts = raw_tag.split(":", 1)
-            next_step = parts[1].strip() if len(parts) > 1 else "接续推进下一阶段"
-            return clean_text, next_step, False
+        if tag_type == "DONE":
+            return clean_text, None, None, True
+        if tag_type == "CONTINUE":
+            return clean_text, tag_val or "接续推进下一阶段", None, False
+        if tag_type in ("WAIT", "PAUSE"):
+            return clean_text, None, tag_val or "等待用户完成打卡或提供反馈", False
 
-        return clean_text, None, False
+        return clean_text, None, None, False
 
     def on_model_reply(
         self,
@@ -141,31 +167,57 @@ class TopicProgressionService:
         raw_text: str,
         config: Dict[str, Any],
     ) -> str:
-        """
-        在模型回复完成时调用，检测是否包含继续或结束标记，并启动/推进任务。
-        :return: 裁剪掉标记后的干净文本供发送
-        """
-        clean_text, next_step, is_done = self.check_and_strip_tags(raw_text)
+        """模型回复产生后分析状态"""
+        clean_text, next_step, wait_exp, is_done = self.check_and_strip_tags(raw_text)
 
         if not config.get("available", True):
             return clean_text
 
         if is_done:
             if self.is_active(umo):
-                self.stop_session(umo, "模型回复 [DONE]")
+                self.stop_session(umo, "模型任务达成 [DONE]")
             return clean_text
 
+        is_group = ":group:" in umo or ":group_message:" in umo
+        if is_group and not config.get("allow_group", True):
+            return clean_text
+
+        max_rounds = int(config.get("max_rounds", 12) or 12)
+        interval = float(config.get("interval_seconds", 5.0) or 5.0)
+        reset_sec = float(config.get("reset_seconds_on_user_input", 3.5) or 3.5)
+        llm_provider = str(config.get("llm_provider_id", "") or "")
+
+        # 情况 1: 遇到 [WAIT: expectation] 进入等待用户交互挂起态
+        if wait_exp:
+            session = self._sessions.get(umo)
+            if not session or not session.is_active:
+                task_goal = clean_text[:80] + ("…" if len(clean_text) > 80 else "")
+                session = ProgressionSession(
+                    umo=umo,
+                    user_id=user_id,
+                    nickname=nickname,
+                    task_goal=task_goal,
+                    next_step="",
+                    max_rounds=max_rounds,
+                    interval_seconds=interval,
+                    reset_seconds=reset_sec,
+                    llm_provider_id=llm_provider,
+                )
+                self._sessions[umo] = session
+                logger.info(f"[Fiscok's][progression] ［log］开启了持续进行任务（交互式挂起态: 等待用户「{wait_exp}」）")
+
+            session.state = "wait_user"
+            session.wait_expectation = wait_exp
+            session.is_waiting = True
+            # 取消自动定时器，安静等待用户在现实中行动或发送消息
+            if session.timer_task and not session.timer_task.done():
+                session.timer_task.cancel()
+            session.timer_task = None
+            logger.info(f"[Fiscok's][progression] 任务进入阶段性静默挂起：安静等待用户反馈（期待: {wait_exp}）")
+            return clean_text
+
+        # 情况 2: 遇到 [CONTINUE: next_step] 单向长任务连续推进
         if next_step:
-            # 检查群聊权限
-            is_group = ":group:" in umo or ":group_message:" in umo
-            if is_group and not config.get("allow_group", True):
-                return clean_text
-
-            max_rounds = int(config.get("max_rounds", 12) or 12)
-            interval = float(config.get("interval_seconds", 5.0) or 5.0)
-            reset_sec = float(config.get("reset_seconds_on_user_input", 3.5) or 3.5)
-            llm_provider = str(config.get("llm_provider_id", "") or "")
-
             session = self._sessions.get(umo)
             if not session or not session.is_active:
                 task_goal = clean_text[:80] + ("…" if len(clean_text) > 80 else "")
@@ -183,6 +235,7 @@ class TopicProgressionService:
                 self._sessions[umo] = session
                 logger.info(f"[Fiscok's][progression] ［log］开启了持续进行任务（会话: {umo}）")
             else:
+                session.state = "continue"
                 session.next_step = next_step
                 session.round += 1
 
@@ -192,16 +245,12 @@ class TopicProgressionService:
 
     async def handle_user_intercept(self, event: Any, config: Dict[str, Any]) -> bool:
         """
-        在用户消息到达时进行拦截处理（高优先级钩子调用）。
-        :return: True 表示当前消息继续正常传递；False 表示消息已被行进引擎捕获/拦截，调用方应停止流转。
+        在用户消息到达时进行拦截处理。
+        支持：终止词安全退出、挂起态精准接续、等待倒计时重置。
         """
         umo = getattr(event, "unified_msg_origin", "")
         session = self._sessions.get(umo)
         if not session or not session.is_active:
-            return True
-
-        # 若不在等待倒计时窗口中，则不作为插话拦截
-        if not session.is_waiting:
             return True
 
         message = (getattr(event, "message_str", "") or "").strip()
@@ -218,33 +267,43 @@ class TopicProgressionService:
             self.stop_session(umo, "用户输入终止指令")
             if hasattr(event, "stop_event"):
                 event.stop_event()
-            # 发送收尾反馈
             try:
                 await self.plugin.context.send_message(
-                    umo, MessageChain(chain=[Plain("好的，持续任务已为你停止。")])
+                    umo, MessageChain(chain=[Plain("好的，持续任务已为你停止啦~")])
                 )
             except Exception:
                 pass
             return False
 
-        # 捕获用户插话，重置等待计时器
-        session.pending_user_messages.append(message)
-        logger.info(f"[Fiscok's][progression] ［log］收到用户信息，重置等待时间（内容: {message[:40]}）")
+        # 如果会话处于 [WAIT] 挂起态（例如等待用户打卡照或回复）：
+        # 用户的这次输入就是关键的驱动输入！立即激活引擎执行下一轮接续！
+        if session.state == "wait_user":
+            session.pending_user_messages.append(message)
+            logger.info(f"[Fiscok's][progression] 收到用户挂起反馈，激活接续推进: {message[:40]}")
+            session.state = "continue"
+            session.is_waiting = False
+            session.round += 1
+            if hasattr(event, "stop_event"):
+                event.stop_event()
+            asyncio.create_task(self._execute_next_step(session))
+            return False
 
-        # 取消之前的定时器，重新以 reset_seconds 倒计时
-        if session.timer_task and not session.timer_task.done():
-            session.timer_task.cancel()
+        # 如果会话处于 [CONTINUE] 倒计时等待窗口：
+        if session.is_waiting:
+            session.pending_user_messages.append(message)
+            logger.info(f"[Fiscok's][progression] ［log］收到用户信息，重置等待时间（内容: {message[:40]}）")
+            if session.timer_task and not session.timer_task.done():
+                session.timer_task.cancel()
+            session.timer_task = asyncio.create_task(
+                self._wait_and_proceed(session, delay=session.reset_seconds)
+            )
+            if hasattr(event, "stop_event"):
+                event.stop_event()
+            return False
 
-        session.timer_task = asyncio.create_task(
-            self._wait_and_proceed(session, delay=session.reset_seconds)
-        )
-
-        if hasattr(event, "stop_event"):
-            event.stop_event()
-        return False
+        return True
 
     def _schedule_next_step(self, session: ProgressionSession) -> None:
-        """开启下一轮任务等待"""
         session.is_waiting = True
         if session.timer_task and not session.timer_task.done():
             session.timer_task.cancel()
@@ -255,20 +314,54 @@ class TopicProgressionService:
         )
 
     async def _wait_and_proceed(self, session: ProgressionSession, delay: float) -> None:
-        """延迟等待并执行下一轮推进"""
         try:
             await asyncio.sleep(delay)
         except asyncio.CancelledError:
             return
 
         session.is_waiting = False
-        if not session.is_active:
+        if not session.is_active or session.state == "wait_user":
             return
 
         await self._execute_next_step(session)
 
+    def _assemble_system_prompt(self, session: ProgressionSession) -> str:
+        """为自主推进任务完整继承当前会话的人设基线、情绪、好感度与羁绊指南"""
+        parts = []
+        try:
+            # 1. 尝试获取 AstrBot 原生人设
+            persona_mgr = getattr(self.plugin.context, "persona_manager", None)
+            if persona_mgr and hasattr(persona_mgr, "personas_v3"):
+                for p in persona_mgr.personas_v3:
+                    if p.get("prompt"):
+                        parts.append(str(p["prompt"]).strip())
+                        break
+        except Exception:
+            pass
+
+        # 2. 演化自我设定
+        overlay = str(getattr(self.plugin, "_persona_overlay", "") or "").strip()
+        if overlay and self.plugin.config.get("persona_evolution_config", {}).get("available", False):
+            parts.append(f"你的自我设定：{overlay}")
+
+        # 3. 隔离情绪与好感羁绊
+        if hasattr(self.plugin, "emotion_service") and self.plugin.emotion_service:
+            current_emo = self.plugin.get_current_emotion(session.umo)
+            affinity = self.plugin.data_manager.get_user_affinity(session.user_id, session.nickname)
+            bond_stage, stage_guidance = self.plugin.emotion_service.get_bond_stage(affinity)
+            parts.append(
+                f"<关系与状态>\n"
+                f"当前心情：{current_emo}\n"
+                f"对「{session.nickname}」的好感度：{affinity}/100\n"
+                f"羁绊关系：{bond_stage}\n"
+                f"相处指南：{stage_guidance}\n"
+                f"表达要求：始终严格保持角色人设的可爱口吻，禁止使用系统监督员、客观公文式或冷冰冰的旁白；不要输出诸如“（当前阶段输出）”、“（静默监听持续中）”等状态声明。\n"
+                f"</关系与状态>"
+            )
+
+        return "\n\n".join(parts)
+
     async def _execute_next_step(self, session: ProgressionSession) -> None:
-        """组装上下文并向 LLM 发起推进请求"""
         umo = session.umo
         if session.round > session.max_rounds:
             self.stop_session(umo, f"已达最大连续推进轮数上限 ({session.max_rounds})")
@@ -276,64 +369,86 @@ class TopicProgressionService:
 
         logger.info(f"[Fiscok's][progression] ［log］下一请求已发送（第 {session.round} 轮）")
 
-        # 组装推进输入提示词
         user_interruption = ""
         if session.pending_user_messages:
             merged_user_msg = "；".join(session.pending_user_messages)
             session.pending_user_messages.clear()
-            user_interruption = (
-                f"\n【用户在中途提出的反馈/疑问】：{merged_user_msg}\n"
-                f"（请先自然且切题地回应并解答用户的疑问，然后再顺畅地接续后续任务内容）\n"
-            )
+            if session.wait_expectation:
+                user_interruption = (
+                    f"\n【用户根据你之前的期待给出了反馈】：{merged_user_msg}\n"
+                    f"（你之前在等待用户：{session.wait_expectation}。现在用户已经行动/给出了反馈，请亲切地针对反馈予以评价或解答，并顺畅接续后续内容！）\n"
+                )
+                session.wait_expectation = ""
+            else:
+                user_interruption = (
+                    f"\n【用户在中途提出的反馈/疑问】：{merged_user_msg}\n"
+                    f"（请先自然切题地回应并解答用户的疑问，然后再顺畅地接续后续任务内容）\n"
+                )
 
         step_prompt = (
             f"请自主推进当前正在进行的任务：\n"
             f"【任务总体目标】：{session.task_goal}\n"
-            f"【当前阶段推进要求】：{session.next_step}\n"
+            f"【当前阶段推进要求】：{session.next_step or '继续接续后续内容'}\n"
             f"{user_interruption}"
-            f"请直接给出这一阶段的内容输出。如果任务已全部圆满结束，请在末尾附带 [DONE]；"
-            f"如果任务仍需继续进行下一步，请在末尾附带 [CONTINUE: 下一步具体要做什么]。"
+            f"【控制标记规范】：\n"
+            f"1. 如果当前任务需要给对方留出在现实中行动或思考的时间（例如需要对方发打卡照、测数据、去现场等），请在末尾附带 [WAIT: 简述等待对方做什么]；\n"
+            f"2. 如果属于单方面连续长篇推演/讲故事/汇报，请在末尾附带 [CONTINUE: 下一步做什么]；\n"
+            f"3. 如果任务全部圆满结束，请在末尾附带 [DONE]。\n"
+            f"重要原则：只输出角色对话内容本身，绝对不要输出任何系统旁白或带括号的状态自言自语（如禁止输出类似“（静默监听中）”）。"
         )
 
         try:
             context = self.plugin.context
             provider = await get_aux_provider(context, session.llm_provider_id)
-
-            # 获取近期对话上下文
             contexts = await self.plugin.conversation_contexts(umo, limit=8)
+            system_prompt = self._assemble_system_prompt(session)
 
             response = await provider.text_chat(
                 prompt=step_prompt,
                 contexts=contexts,
-                system_prompt=getattr(provider, "default_system_prompt", "") or "",
+                system_prompt=system_prompt,
             )
             raw_reply = str(getattr(response, "completion_text", "") or "").strip()
             if not raw_reply:
                 self.stop_session(umo, "模型返回为空")
                 return
 
-            # 解析控制标记
-            clean_text, next_step, is_done = self.check_and_strip_tags(raw_reply)
+            clean_text, next_step, wait_exp, is_done = self.check_and_strip_tags(raw_reply)
 
-            # 发送给用户（支持分段与拟真打字延迟）
+            # 如果清洗完后为空（例如模型只输出了元状态旁白），则不发废话
+            if not clean_text:
+                logger.info(f"[Fiscok's][progression] 本轮模型仅产生内部元状态自语，已自动过滤且不发送空消息")
+                if is_done:
+                    self.stop_session(umo, "模型任务目标达成")
+                elif wait_exp:
+                    session.state = "wait_user"
+                    session.wait_expectation = wait_exp
+                    session.is_waiting = True
+                return
+
             await self._send_progression_reply(umo, clean_text)
-
-            # 写回 AstrBot 会话历史
             await self.plugin._append_assistant_history(umo, clean_text)
 
-            if is_done or not next_step:
+            if is_done:
                 self.stop_session(umo, "模型任务目标达成")
-            else:
+            elif wait_exp:
+                session.state = "wait_user"
+                session.wait_expectation = wait_exp
+                session.is_waiting = True
+                logger.info(f"[Fiscok's][progression] 任务进入阶段性静默挂起：等待用户「{wait_exp}」")
+            elif next_step:
+                session.state = "continue"
                 session.round += 1
                 session.next_step = next_step
                 self._schedule_next_step(session)
+            else:
+                self.stop_session(umo, "模型任务自然完结")
 
         except Exception as e:
             logger.warning(f"[Fiscok's][progression] 执行自主推进请求异常: {e}")
             self.stop_session(umo, f"异常中断: {e}")
 
     async def _send_progression_reply(self, umo: str, text: str) -> None:
-        """发送推进结果消息，配合拟真延迟与分段"""
         if not text:
             return
 

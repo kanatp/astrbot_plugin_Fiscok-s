@@ -54,14 +54,22 @@
    * **`BotLifeEngine`**：每夜凌晨自主调用模型规划新一天 24 小时 8 个时段的生活日程与主题，支持平滑 Fallback 兜底池；
    * **主动生活随拍分享**：私聊主动聊天时，模型可结合生活碎念自主附带生活照占位符 `[pic:图片ID]`，分步优雅发送。
 4. **自主连续推进与 CLM 上下文管理**：
-   * **`TopicProgressionService`**：多步长任务自主推进（`[CONTINUE: 下一步]` / `[DONE]`），等待期间拦截用户插话并重置倒计时（“先解答、后推进”），支持终止意图安全打断；
+   * **`TopicProgressionService` (v2.0)**：三态拟人化自主行进状态机：
+     - 单向长任务模式：`[CONTINUE: 下一步]` 连续推演；
+     - 交互式挂起模式：`[WAIT: 期待用户行动]` 安静等待现实行动（如健身打卡、辅导教学），不进行 5 秒强制主动催促打扰，用户输入后携期待上下文接续；
+     - 任务完结模式：`[DONE]` 自然收尾；
+     - 全量继承角色人设基线、当前隔离心情、好感度与四阶羁绊相处指南，杜绝系统监督员冷漠口吻；
+     - 内部元状态旁白过滤（自动滤除“（当前阶段输出）”、“（静默监听持续中）”等状态自语）；
    * **`CLMContextService`**：基于 Meta FAIR 顶会论文《Context Language Models》，接替原生滑窗，实现 **Context as a File (CaaF)** 结构化工作记忆账本，直传上下文精简为最新 6 条紧凑记录（Token 降低 60%+），后台自主执行锚定、更新、浓缩与剪枝。
 5. **多平台搬运与社交媒体订阅推送**：
    * **Twitter 订阅推送**：基于 RSSHub 定时批量拉取推特博主动态，以合并转发消息（Forward Node）形式推送到指定群聊，支持图片、视频预览及 Cookie 维护；
    * **Instagram 订阅推送**：基于 Instaloader 定时抓取指定博主的帖子与快拍（Stories），带图文合并转发推送；
    * **Bilibili 重复视频统计（火星救援）**：自动检测群内分享的 B 站视频 BV 号，提示首次分享者、时间与历史累计重复次数。
-6. **双端协作与 WebUI 面板**：
-   * Live2D 桌面端桥接（`core/suzu_bridge.py`）与浏览器管理面板（`core/suzu_webui.py`），提供全量配置、状态监控、提示词在线编辑、记忆与账本在线管理。
+6. **双端协作、Live2D 聊天房多模态协议与 WebUI 面板**：
+   * **Live2D 聊天房多模态模式**：协议端输出 `messages` 图文混排气泡流，将表情包、人设立绘照片及 Venice AI 实时生图落地到桌面端；
+   * **资产服务与消息轮询**：提供 `GET /suzu/asset/{kind}/{filename}` 图片托管服务及 `GET /suzu/room/messages` 消息流轮询接口；
+   * **Live2D 桌面端改造文档**：提供完整指引（`.trae/documents/live2d-chatroom-multimodal-upgrade.md`）；
+   * **WebUI 面板**：浏览器管理面板（`core/suzu_webui.py`），提供全量配置、状态监控、提示词在线编辑、记忆与账本在线管理。
 
 ---
 

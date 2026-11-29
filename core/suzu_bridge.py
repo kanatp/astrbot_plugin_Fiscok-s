@@ -157,6 +157,8 @@ class SuzuBridge:
         self._proactive_prompt_cache: tuple = ("", 0.0)
         # 最近同步的动作目录（按会话隔离，模型切换时覆盖），供插件 WebUI 展示
         self._action_catalogs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        # 聊天房多模态消息流历史（供 Live2D 桌面端以聊天气泡流呈现图文混排）
+        self._room_message_history: List[Dict[str, Any]] = []
         # 插件 WebUI（密码会话）；初始化失败时降级为纯桥接，不影响桌面端使用。
         self.webui = None
         try:
@@ -271,6 +273,8 @@ class SuzuBridge:
         app.router.add_get("/suzu/memory", self._memory)
         app.router.add_post("/suzu/memory/note", self._memory_note)
         app.router.add_post("/suzu/persona/evolve", self._persona_evolve)
+        app.router.add_get("/suzu/asset/{kind}/{filename}", self._serve_asset)
+        app.router.add_get("/suzu/room/messages", self._room_messages)
         if self.webui is not None:
             self.webui.register(app)
 
@@ -804,23 +808,139 @@ class SuzuBridge:
         user_text: str = "",
         clipped: Optional[Dict[str, Any]] = None,
     ) -> web.Response:
-        """统一构造聊天响应：动作由规划器按动作目录选择，不做任何情绪映射。"""
+        """统一构造聊天响应：动作由规划器选择，消息支持聊天房模式（图文混排、表情包、生图）"""
         reply = _clip(reply, 12000)
         emotion = str(self.plugin.current_emotion or "")
         affinity = self.plugin.data_manager.get_user_affinity(user_id, nickname)
+
+        # 规划器动作编排
+        planner_clipped = dict(clipped or {})
+        if planner_clipped.get("persona_images"):
+            planner_clipped["persona_images"] = [
+                Path(p).stem for p in planner_clipped["persona_images"]
+            ]
         sequence: List[Dict[str, Any]] = []
         if uses_action_catalog(capabilities):
-            sequence = await self._plan_chat_actions(capabilities, reply, user_text, clipped)
+            sequence = await self._plan_chat_actions(capabilities, reply, user_text, planner_clipped)
         actions = sequence_actions(sequence) if sequence else []
         if request_id:
             self._remember_actions(scope, request_id, actions, sequence)
+
+        # 统一构造聊天房模式（Chat Room）的消息流 (messages) 与图片列表 (images)
+        clipped = clipped or {}
+        messages: List[Dict[str, Any]] = []
+        images: List[Dict[str, Any]] = []
+        host_ip = "127.0.0.1" if self.host in ("0.0.0.0", "127.0.0.1", "") else self.host
+        base_url = f"http://{host_ip}:{self.port}"
+
+        # 1. 文本消息气泡
+        clean_reply = reply.strip()
+        if clean_reply:
+            messages.append({
+                "type": "text",
+                "text": clean_reply,
+            })
+
+        # 2. 表情包图片 (meme)
+        for meme_path in (clipped.get("memes") or []):
+            try:
+                p = Path(meme_path)
+                if p.exists():
+                    url = f"/suzu/asset/meme/{p.name}"
+                    img_item = {
+                        "type": "image",
+                        "imageType": "meme",
+                        "filename": p.name,
+                        "url": url,
+                        "fullUrl": f"{base_url}{url}",
+                        "localPath": str(p),
+                        "alt": "表情包",
+                    }
+                    messages.append(img_item)
+                    images.append(img_item)
+            except Exception:
+                pass
+
+        # 3. 人设生活随拍图片 (persona)
+        for img_path in (clipped.get("persona_images") or []):
+            try:
+                p = Path(img_path)
+                if p.exists():
+                    url = f"/suzu/asset/persona/{p.name}"
+                    img_item = {
+                        "type": "image",
+                        "imageType": "persona",
+                        "filename": p.name,
+                        "url": url,
+                        "fullUrl": f"{base_url}{url}",
+                        "localPath": str(p),
+                        "alt": p.stem,
+                    }
+                    messages.append(img_item)
+                    images.append(img_item)
+            except Exception:
+                pass
+
+        # 4. 实时生图 (draw)
+        draw_prompts = clipped.get("draw_prompts") or []
+        if draw_prompts:
+            gen_cfg = self.plugin.config.get("image_gen_config", {})
+            if gen_cfg.get("available", False) and str(gen_cfg.get("model") or "").strip():
+                for prompt in draw_prompts[:1]:
+                    try:
+                        from ..api.image_gen_apis import generate_image, resolve_reference_image
+                        reference = resolve_reference_image(
+                            Path(self.plugin.plugin_data_path),
+                            self.plugin.config.get("persona_image_config", {}),
+                            gen_cfg,
+                        )
+                        gen_path = await generate_image(
+                            gen_cfg,
+                            prompt,
+                            Path(self.plugin.data_manager.generated_image_root),
+                            reference_image=reference,
+                        )
+                        if gen_path and Path(gen_path).exists():
+                            p = Path(gen_path)
+                            url = f"/suzu/asset/generated/{p.name}"
+                            img_item = {
+                                "type": "image",
+                                "imageType": "generated",
+                                "filename": p.name,
+                                "url": url,
+                                "fullUrl": f"{base_url}{url}",
+                                "localPath": str(p),
+                                "alt": prompt,
+                            }
+                            messages.append(img_item)
+                            images.append(img_item)
+                            logger.info(f"[Fiscok's][suzu] 桌面端实时生图成功并注入消息流: {p.name}")
+                    except Exception as exc:
+                        logger.warning(f"[Fiscok's][suzu] 桌面端实时生图失败: {exc}")
+
+        # 记录机器人回复到聊天房历史
+        for idx, m in enumerate(messages):
+            self._record_room_message({
+                "id": f"{request_id}_{idx}",
+                "sender": "bot",
+                "timestamp": time.time(),
+                **m,
+            })
+
+        bond_stage = ""
+        if hasattr(self.plugin, "emotion_service") and self.plugin.emotion_service:
+            bond_stage, _ = self.plugin.emotion_service.get_bond_stage(affinity)
+
         body: Dict[str, Any] = {
             "ok": True,
             "protocolVersion": PROTOCOL_VERSION,
             "requestId": request_id,
-            "reply": reply,
+            "reply": reply,             # 纯文本回复（100% 向下兼容）
+            "messages": messages,       # 聊天房模式：气泡消息流（图文混排、表情包、生图）
+            "images": images,           # 本轮附带图片列表
             "emotion": emotion,
             "affinity": affinity,
+            "bondStage": bond_stage,
             "visionUsed": bool(vision_used),
             "actions": actions,
             "warnings": list(warnings),
@@ -868,6 +988,45 @@ class SuzuBridge:
         actions = [step for step in planned if step["type"] == "action"]
         return actions + [{"type": "say", "text": reply}]
 
+    # ---------------- 聊天房消息流与资产服务 ----------------
+
+    def _record_room_message(self, msg: Dict[str, Any]) -> None:
+        """记录一条消息到滚动历史"""
+        self._room_message_history.append(msg)
+        if len(self._room_message_history) > 200:
+            del self._room_message_history[: len(self._room_message_history) - 200]
+
+    async def _serve_asset(self, request: web.Request) -> web.Response:
+        """为 Live2D 桌面端提供图片资产 HTTP 访问（表情包、人设图、AI 生图）"""
+        kind = str(request.match_info.get("kind") or "").strip().lower()
+        filename = str(request.match_info.get("filename") or "").strip()
+        if ".." in filename or "/" in filename or "\\" in filename:
+            raise web.HTTPForbidden()
+
+        target_path: Optional[Path] = None
+        if kind == "meme":
+            target_path = Path(self.plugin.data_manager.meme_library_root) / filename
+        elif kind == "persona":
+            target_path = Path(self.plugin.plugin_data_path) / "persona_images" / filename
+            if not target_path.exists():
+                target_path = Path(self.plugin.plugin_data_path) / filename
+        elif kind == "generated":
+            target_path = Path(self.plugin.data_manager.generated_image_root) / filename
+
+        if target_path and target_path.exists() and target_path.is_file():
+            return web.FileResponse(target_path, headers={"Cache-Control": "public, max-age=86400"})
+        raise web.HTTPNotFound()
+
+    async def _room_messages(self, request: web.Request) -> web.Response:
+        """供 Live2D 桌面端以聊天房模式获取/轮询近期消息流"""
+        since = float(request.query.get("since", 0) or 0)
+        limit = min(50, max(1, int(request.query.get("limit", 20) or 20)))
+        items = [
+            m for m in self._room_message_history
+            if m.get("timestamp", 0) > since
+        ][-limit:]
+        return _json({"ok": True, "messages": items})
+
     # ---------------- 路由 ----------------
 
     async def _health(self, request: web.Request) -> web.Response:
@@ -885,6 +1044,8 @@ class SuzuBridge:
                     "actionReceipts": True,
                     "actionCatalog": True,
                     "proactiveEvents": True,
+                    "chatRoomMessages": True,
+                    "assetServer": True,
                 },
                 "time": _iso_now(),
             }
@@ -1015,6 +1176,15 @@ class SuzuBridge:
         # 用户聊天优先：丢弃该会话尚未下发的主动指令
         if session_id:
             self.companion_router.drop_pending(self.memory_user_id, session_id)
+
+        # 记录用户发出的消息到聊天房历史
+        self._record_room_message({
+            "id": request_id or f"u_{int(time.time() * 1000)}",
+            "sender": "user",
+            "type": "text",
+            "text": text,
+            "timestamp": time.time(),
+        })
 
         async with self._session_lock(scope):
             if self.chat_mode == "astrbot":
@@ -1404,6 +1574,18 @@ class SuzuBridge:
                 normalize_capabilities(payload.get("capabilities")),
                 str(session_id or ""),
             )
+
+        # 若主动陪伴下发了发言指令，记录到聊天房消息流历史
+        command = response.get("command") if isinstance(response, dict) else None
+        if isinstance(command, dict) and command.get("text"):
+            self._record_room_message({
+                "id": str(command.get("commandId") or f"pro_{int(time.time() * 1000)}"),
+                "sender": "bot",
+                "type": "text",
+                "text": str(command["text"]),
+                "timestamp": time.time(),
+            })
+
         return _json(response)
 
     def _companion_planner(self) -> Tuple[Any, str]:

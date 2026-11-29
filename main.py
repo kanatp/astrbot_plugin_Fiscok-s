@@ -109,7 +109,7 @@ def _strip_internal_leaks(text: str) -> str:
     return text
 
 
-@register("Fiscok-s Plugins", "Fiscok", "Fiscok自用插件", "3.3")
+@register("Fiscok-s Plugins", "Fiscok", "Fiscok自用插件", "3.4")
 class Core(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -2196,9 +2196,14 @@ class Core(Star):
                             component.text = component.text.replace(f"[{placeholder_tag}:{emotion}]", "")
                         component.text = re.sub(r'\n{3,}', '\n\n', component.text).strip()
 
-            # 保存待发送表情包路径到事件 extra
+            # 保存待发送表情包路径到事件 extra，桌面端同步记录到 clipped 字典
             if memes_to_send:
                 event.set_extra("_memes_to_attach", memes_to_send)
+                if bool(event.get_extra('_suzu_pipeline')):
+                    self.remember_suzu_clipped(
+                        event.unified_msg_origin,
+                        memes=memes_to_send,
+                    )
 
         except Exception as e:
             logger.error(f"[Fiscok's][meme] 处理 LLM 响应时出错: {e}", exc_info=True)
@@ -2251,10 +2256,10 @@ class Core(Star):
             resp.completion_text = re.sub(r'\n{3,}', '\n\n', text).strip()
             self._strip_patterns_from_chain(resp, patterns)
             if is_suzu:
-                # 桌面端不发送图片，直接把裁剪掉的意图交给动作规划器
+                # 桌面端记录裁剪掉的意图与图片完整路径，供动作规划与聊天房多模态消息流使用
                 self.remember_suzu_clipped(
                     event.unified_msg_origin,
-                    persona_images=[Path(path).stem for path in images_to_attach],
+                    persona_images=images_to_attach,
                     draw_prompts=draw_requests,
                 )
             else:
@@ -2414,11 +2419,10 @@ class Core(Star):
             config=prog_cfg,
         )
 
-        # 裁剪 Plain 组件中的标签
+        # 裁剪 Plain 组件中的标签与元状态自语
         for component in result.chain:
             if isinstance(component, Plain):
-                component.text = _PROGRESSION_TAG_RE.sub('', component.text or '').strip()
-                component.text = re.sub(r'\n{3,}', '\n\n', component.text).strip()
+                component.text = self.progression_service.check_and_strip_tags(component.text or '')[0]
 
     @filter.on_decorating_result()
     async def on_decorating_result_sanitize_hook(self, event: AstrMessageEvent):
