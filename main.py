@@ -95,16 +95,22 @@ _INTERNAL_META_LINES = (
 
 
 def _strip_internal_leaks(text: str) -> str:
-    """清除模型误复述的内部提示、元信息行以及可能残留泄露的生图/人设图占位符"""
+    """清除模型误复述的内部提示、元信息行以及可能残留泄露的表情包/生图/人设图占位符与空标签"""
     if not text:
         return text
     text = _INTERNAL_REMINDER_BLOCK.sub('', text)
     text = _INTERNAL_REMINDER_TAG.sub('', text)
     for pattern in _INTERNAL_META_LINES:
         text = pattern.sub('', text)
-    # 防御性清理未闭合或缺失冒号的生图/人设图占位符（如 [draw]描述 或 [draw:描述]）
-    text = re.sub(r'[\[【](?:draw|pic)\s*[:：].*?[\]】]', '', text)
-    text = re.sub(r'\[(?:draw|pic)\].*?(?=(?:\n|$))', '', text)
+    # 防御性清理未闭合或缺失冒号的占位符（如 [draw]描述, [pic:id], [meme:情绪], [表情:情绪] 等）
+    text = re.sub(r'[\[【](?:draw|pic|meme|表情|表情包|emoji)\s*[:：].*?[\]】]', '', text, flags=re.I)
+    text = re.sub(r'\[(?:draw|pic|meme|表情|表情包|emoji)\].*?(?=(?:\n|$))', '', text, flags=re.I)
+    text = re.sub(r'\[/(?:draw|pic|meme|表情|表情包|emoji)\]', '', text, flags=re.I)
+    text = re.sub(r'[\[【](?:draw|pic|meme|表情|表情包|emoji)\s*[:：]?\s*[\]】]', '', text, flags=re.I)
+    # 防御性清理可能残留的任务控制标记
+    text = re.sub(r'\[(?:CONTINUE|WAIT|PAUSE|DONE)\s*[:：]?.*?\]', '', text, flags=re.I)
+    # 彻底清理孤立的空方括号或空中文括号（如 [] 或 【】 或 [ ] 等）
+    text = re.sub(r'[\[【]\s*[\]】]', '', text)
     text = re.sub(r'\n{3,}', '\n\n', text).strip()
     return text
 
@@ -2137,40 +2143,36 @@ class Core(Star):
     @filter.on_llm_response()
     async def on_llm_response_hook(self, event: AstrMessageEvent, resp):
         """
-        LLM 响应后处理：解析占位符，清理文本和消息链中的占位符，标记待发送的表情包
+        LLM 响应后处理：解析表情包占位符，清理文本和消息链中的占位符，标记待发送的表情包
         """
+        text = getattr(resp, 'completion_text', '') or ''
+        if not text:
+            return
+
         meme_config = self.config.get('meme_config', {})
-        if not meme_config.get('meme_available', False):
+        placeholder_tag = str(meme_config.get('placeholder_tag') or 'meme').strip() or 'meme'
+
+        # 无论 meme_available 是否开启，只要文本中出现了表情包占位符或孤立空括号，一律彻底清理，防止泄露给用户
+        clean_text, matches, patterns = self._extract_meme_tags(text, placeholder_tag)
+        if not patterns:
+            return
+
+        # 第一时间无条件从 completion_text 和 result_chain 中剔除标签
+        resp.completion_text = clean_text
+        self._strip_patterns_from_chain(resp, patterns)
+
+        if not meme_config.get('meme_available', False) or not matches:
             return
 
         try:
-            completion_text = resp.completion_text
-            if not completion_text:
-                return
-
-            placeholder_tag = meme_config.get('placeholder_tag', 'meme')
-            # 匹配占位符 [meme:情绪描述]
-            pattern = rf'\[{placeholder_tag}:(.+?)\]'
-            matches = re.findall(pattern, completion_text)
-
-            if not matches:
-                return
-
-            logger.info(f"[Fiscok's][meme] 发现 {len(matches)} 个表情包占位符: {matches}")
-
-            if event.get_extra('_suzu_pipeline'):
-                # 桌面端：表情包不随回复发出，但情绪标签交给动作规划器编排
-                self.remember_suzu_clipped(
-                    event.unified_msg_origin, memes=[m.strip() for m in matches]
-                )
+            logger.info(f"[Fiscok's][meme] 截获并剥离 {len(matches)} 个表情包占位符: {matches}")
+            is_suzu = bool(event.get_extra('_suzu_pipeline'))
 
             memes_to_send = []
-            clean_text = completion_text
-
             for emotion in matches:
                 meme = self.data_manager.find_meme_by_emotion(emotion.strip())
                 if not meme:
-                    logger.info(f"[Fiscok's][meme] 未找到匹配情绪 '{emotion}' 的表情包")
+                    logger.info(f"[Fiscok's][meme] 未找到匹配情绪 '{emotion}' 的表情包，已优雅剥离标签")
                     continue
 
                 meme_path = self.data_manager.meme_library_root / meme.get('filename', '')
@@ -2179,34 +2181,19 @@ class Core(Star):
                     continue
 
                 memes_to_send.append(str(meme_path))
-                # 从文本中移除占位符
-                clean_text = clean_text.replace(f"[{placeholder_tag}:{emotion}]", "")
                 logger.info(f"[Fiscok's][meme] 已标记表情包待发送: {meme_path}")
-
-            # 清理文本中多余的空行
-            clean_text = re.sub(r'\n{3,}', '\n\n', clean_text).strip()
-            resp.completion_text = clean_text
-
-            # 同步清理 result_chain 中的 Plain 组件
-            if hasattr(resp, 'result_chain') and resp.result_chain:
-                chain = resp.result_chain.chain if hasattr(resp.result_chain, 'chain') else []
-                for component in chain:
-                    if isinstance(component, Plain):
-                        for emotion in matches:
-                            component.text = component.text.replace(f"[{placeholder_tag}:{emotion}]", "")
-                        component.text = re.sub(r'\n{3,}', '\n\n', component.text).strip()
 
             # 保存待发送表情包路径到事件 extra，桌面端同步记录到 clipped 字典
             if memes_to_send:
                 event.set_extra("_memes_to_attach", memes_to_send)
-                if bool(event.get_extra('_suzu_pipeline')):
+                if is_suzu:
                     self.remember_suzu_clipped(
                         event.unified_msg_origin,
                         memes=memes_to_send,
                     )
 
         except Exception as e:
-            logger.error(f"[Fiscok's][meme] 处理 LLM 响应时出错: {e}", exc_info=True)
+            logger.error(f"[Fiscok's][meme] 处理表情包查找时出错: {e}", exc_info=True)
 
     @filter.on_llm_response()
     async def on_llm_response_image_hook(self, event: AstrMessageEvent, resp):
@@ -2269,6 +2256,68 @@ class Core(Star):
                     event.set_extra('_draw_requests', draw_requests)
         except Exception as e:
             logger.error(f"[Fiscok's][image] 处理图片占位符时出错: {e}", exc_info=True)
+
+    @staticmethod
+    def _extract_meme_tags(text: str, tag: str = "meme") -> tuple[str, List[str], List[str]]:
+        """
+        鲁棒提取表情包占位符并从文本中彻底清理剥离。
+        无论后续是否能在表情包库中匹配到图片，占位符标签都必须从文本中彻底剔除，
+        绝不能让 [meme:情绪] 或 [] 等标签泄露给用户。
+
+        支持以下变体格式：
+        1. [meme:情绪], [meme：情绪], 【meme:情绪】, 【meme：情绪】
+        2. [meme: 情绪] / [meme: 情绪 ]（冒号后带空格）
+        3. [meme]情绪[/meme]（BBCode 格式）
+        4. [meme]情绪（未闭合标签）
+        5. [表情:情绪], [表情：情绪], [表情包:情绪], [表情包：情绪], 【表情:情绪】, 【表情包:情绪】
+        6. [meme], 【meme】, [meme:], [meme：]（空标签或缺失情绪）
+        7. 孤立的空方括号或空中文括号 [] / 【】
+        """
+        emotions = []
+        patterns = []
+        tags_to_match = [re.escape(tag), r'表情', r'表情包', r'emoji']
+        tag_pattern = "|".join(dict.fromkeys(tags_to_match))
+
+        # 1. 标准中英文方括号与冒号 [meme:情绪] / [meme：情绪] / 【meme:情绪】 / 【meme：情绪】
+        p1 = rf'[\[【](?:{tag_pattern})\s*[:：]\s*(.+?)[\]】]'
+        for m in re.finditer(p1, text):
+            emo = m.group(1).strip()
+            if emo:
+                emotions.append(emo)
+        text = re.sub(p1, '', text)
+        patterns.append(p1)
+
+        # 2. BBCode 成对标签 [meme]情绪[/meme]
+        p2 = rf'\[(?:{tag_pattern})\]\s*(.+?)\s*\[/(?:{tag_pattern})\]'
+        for m in re.finditer(p2, text):
+            emo = m.group(1).strip()
+            if emo:
+                emotions.append(emo)
+        text = re.sub(p2, '', text)
+        patterns.append(p2)
+
+        # 3. 容错单侧标签 [meme]情绪 或 [meme:情绪 直到换行或文本末尾
+        p3 = rf'\[(?:{tag_pattern})\s*[:：]?\s*([A-Za-z0-9_\-\.\u4e00-\u9fa5]+)(?=(?:\n|$|[，。！？\s]))'
+        for m in re.finditer(p3, text):
+            emo = m.group(1).strip()
+            if emo:
+                emotions.append(emo)
+        text = re.sub(p3, '', text)
+        patterns.append(p3)
+
+        # 4. 兜底清除残留的空标签或缺失内容的 [meme], 【meme】, [meme:], [meme：]
+        p4 = rf'[\[【](?:{tag_pattern})\s*[:：]?\s*[\]】]'
+        text = re.sub(p4, '', text)
+        patterns.append(p4)
+
+        # 5. 清除孤立的空方括号或中文括号（如 [] 或 【】）
+        p5 = r'[\[【]\s*[\]】]'
+        text = re.sub(p5, '', text)
+        patterns.append(p5)
+
+        # 6. 清理多余空行
+        clean_text = re.sub(r'\n{3,}', '\n\n', text).strip()
+        return clean_text, emotions, patterns
 
     @staticmethod
     def _extract_draw_prompt_tags(text: str, tag: str, limit: int = 1) -> tuple[str, List[str], List[str]]:
@@ -2454,25 +2503,42 @@ class Core(Star):
         # Live2D 桌面端注入的事件由桥接回包，不能把表情包发到真实 QQ
         if event.get_extra("_suzu_pipeline"):
             return
-        memes_paths = event.get_extra("_memes_to_attach", [])
-        if not memes_paths:
-            return
 
         try:
-            # 再次清理消息链中的占位符残留（防御性检查）
+            # 无论是否有待发送表情包，先无条件执行全量防御性清洗（清除占位符与孤立 []）
             result = event.get_result()
             if result and result.chain:
-                placeholder_tag = self.config.get('meme_config', {}).get('placeholder_tag', 'meme')
-                pattern = rf'\[{placeholder_tag}:.+?\]'
                 for component in result.chain:
                     if isinstance(component, Plain):
-                        component.text = re.sub(pattern, '', component.text).strip()
-                        component.text = re.sub(r'\n{3,}', '\n\n', component.text).strip()
+                        component.text = _strip_internal_leaks(component.text)
 
-            # 延迟单独发送表情包图片（确保文本消息先到达）
+            memes_paths = event.get_extra("_memes_to_attach", [])
+            if not memes_paths:
+                return
+
+            # 若开启了分段拆分发送，计算所有文本段发送完毕的总耗时，将表情包延迟安排在文本全部到达之后
+            seg_cfg = self.config.get('segmented_parser_config', {})
+            delay = 0.5
+            if seg_cfg.get('available', False) and result and result.chain:
+                total_delay = 0.0
+                base_interval = float(seg_cfg.get('send_interval', 0.5) or 0.5)
+                dynamic_typing = seg_cfg.get('dynamic_typing', True)
+                for comp in result.chain:
+                    if isinstance(comp, Plain):
+                        lines = [l.strip() for l in (comp.text or '').split('\n') if l.strip()]
+                        for idx, l in enumerate(lines):
+                            if idx > 0:
+                                if dynamic_typing and hasattr(self, "typing_service"):
+                                    total_delay += self.typing_service.calculate_delay(l, base=base_interval)
+                                else:
+                                    total_delay += base_interval
+                if total_delay > 0:
+                    delay = total_delay + 0.35  # 在最后一句文本发出后再发送表情包
+
+            # 延迟单独发送表情包图片（确保文本消息全部先到达）
             umo = event.unified_msg_origin
             for meme_path in memes_paths:
-                asyncio.create_task(self._send_meme_separately(umo, meme_path))
+                asyncio.create_task(self._send_meme_separately(umo, meme_path, delay=delay))
 
             # 清除 extra 避免重复发送
             event.set_extra("_memes_to_attach", [])
@@ -2495,9 +2561,30 @@ class Core(Star):
 
         try:
             umo = event.unified_msg_origin
-            delay = float(
+            base_delay = float(
                 self.config.get('persona_image_config', {}).get('send_delay', 0.6) or 0
             )
+
+            # 若开启分段发送，将人设立绘图片安排在文本全部发送完之后
+            seg_cfg = self.config.get('segmented_parser_config', {})
+            delay = base_delay
+            result = event.get_result()
+            if seg_cfg.get('available', False) and result and result.chain:
+                total_delay = 0.0
+                base_interval = float(seg_cfg.get('send_interval', 0.5) or 0.5)
+                dynamic_typing = seg_cfg.get('dynamic_typing', True)
+                for comp in result.chain:
+                    if isinstance(comp, Plain):
+                        lines = [l.strip() for l in (comp.text or '').split('\n') if l.strip()]
+                        for idx, l in enumerate(lines):
+                            if idx > 0:
+                                if dynamic_typing and hasattr(self, "typing_service"):
+                                    total_delay += self.typing_service.calculate_delay(l, base=base_interval)
+                                else:
+                                    total_delay += base_interval
+                if total_delay > 0:
+                    delay = total_delay + base_delay
+
             for image_path in images:
                 asyncio.create_task(
                     self._send_image_separately(umo, image_path, '人设图', delay)
@@ -2533,9 +2620,12 @@ class Core(Star):
         if result.chain:
             for component in result.chain:
                 if isinstance(component, Plain):
-                    for line in component.text.split("\n"):
+                    # 拆分前统一执行终极防御性清洗，剥离任何残留占位符与孤立空括号
+                    clean_text = _strip_internal_leaks(component.text or '')
+                    for line in clean_text.split("\n"):
                         line = line.strip()
-                        if line:
+                        # 过滤空白行、孤立的空括号以及残留的标签符号
+                        if line and line not in ("[]", "【】", "[ ]", "【 】"):
                             plain_segments.append(line)
                 else:
                     other_comps.append(component)
@@ -2608,17 +2698,18 @@ class Core(Star):
         except Exception as e:
             logger.debug(f"[Fiscok's][face] 贴表情失败（可能协议端不支持）: {e}")
 
-    async def _send_meme_separately(self, umo: str, meme_path: str):
+    async def _send_meme_separately(self, umo: str, meme_path: str, delay: float = 0.5):
         """
         延迟发送表情包图片（单独一条消息），确保文本消息先到达
         """
         try:
-            await asyncio.sleep(0.5)
+            if delay > 0:
+                await asyncio.sleep(delay)
             path = Path(meme_path)
             if path.exists():
                 chain = MessageChain(chain=[Image.fromFileSystem(str(path))])
                 await self.context.send_message(umo, chain)
-                logger.info(f"[Fiscok's][meme] 已单独发送表情包: {meme_path}")
+                logger.info(f"[Fiscok's][meme] 已单独发送表情包: {meme_path} (延迟 {delay:.2f}s)")
             else:
                 logger.warning(f"[Fiscok's][meme] 表情包文件不存在，跳过: {meme_path}")
         except Exception as e:
