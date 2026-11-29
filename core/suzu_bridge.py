@@ -888,13 +888,15 @@ class SuzuBridge:
             if gen_cfg.get("available", False) and str(gen_cfg.get("model") or "").strip():
                 for prompt in draw_prompts[:1]:
                     try:
-                        from ..api.image_gen_apis import generate_image, resolve_reference_image
+                        from ..api.persona_image_apis import resolve_reference_image
+                        from ..api.wiro_image_apis import generate_image
                         reference = resolve_reference_image(
                             Path(self.plugin.plugin_data_path),
                             self.plugin.config.get("persona_image_config", {}),
                             gen_cfg,
                         )
                         gen_path = await generate_image(
+                            self.plugin.context,
                             gen_cfg,
                             prompt,
                             Path(self.plugin.data_manager.generated_image_root),

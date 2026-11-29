@@ -66,7 +66,7 @@
    * **Instagram 订阅推送**：基于 Instaloader 定时抓取指定博主的帖子与快拍（Stories），带图文合并转发推送；
    * **Bilibili 重复视频统计（火星救援）**：自动检测群内分享的 B 站视频 BV 号，提示首次分享者、时间与历史累计重复次数。
 6. **双端协作、Live2D 聊天房多模态协议与 WebUI 面板**：
-   * **Live2D 聊天房多模态模式**：协议端输出 `messages` 图文混排气泡流，将表情包、人设立绘照片及 Venice AI 实时生图落地到桌面端；
+   * **Live2D 聊天房多模态模式**：协议端输出 `messages` 图文混排气泡流，将表情包、人设立绘照片及 Wiro MCP 实时生图落地到桌面端；
    * **资产服务与消息轮询**：提供 `GET /suzu/asset/{kind}/{filename}` 图片托管服务及 `GET /suzu/room/messages` 消息流轮询接口；
    * **Live2D 桌面端改造文档**：提供完整指引（`.trae/documents/live2d-chatroom-multimodal-upgrade.md`）；
    * **WebUI 面板**：浏览器管理面板（`core/suzu_webui.py`），提供全量配置、状态监控、提示词在线编辑、记忆与账本在线管理。

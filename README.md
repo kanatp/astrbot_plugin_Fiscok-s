@@ -317,7 +317,7 @@ server {
 - **Live2D 桌面端「聊天房多模态交互模式」升级**：
   - 服务端协议扩充：`POST /suzu/chat` 新增 `messages`（聊天气泡流，图文混排）与 `images`（图片清单），保留 `reply` 确保 100% 向下兼容；
   - **桌面端表情包与立绘展示**：解决此前 Live2D 桌面端完全丢弃图片的问题，表情包 `[meme:tag]` 与生活照 `[pic:id]` 直接转化为多模态图片气泡；
-  - **桌面端 Venice AI 实时生图落地**：聊到生图时服务端实时调用 Venice 渲染，直接下发到桌面端气泡中；
+  - **桌面端实时生图落地**：聊到生图时服务端通过 Wiro MCP 实时生成，直接下发到桌面端气泡中；
   - **静态资产服务器与消息流轮询**：新增 `GET /suzu/asset/{kind}/{filename}` 图片托管服务与 `GET /suzu/room/messages` 消息流拉取接口；
   - 编写了详尽的客户端改造指南：[live2d-chatroom-multimodal-upgrade.md](.trae/documents/live2d-chatroom-multimodal-upgrade.md)。
 

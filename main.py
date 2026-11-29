@@ -30,7 +30,7 @@ from .core.api.persona_image_apis import (
     resolve_reference_image,
     format_image_list,
 )
-from .core.api.image_gen_apis import generate_image
+from .core.api.wiro_image_apis import generate_image
 from astrbot.core.message.message_event_result import MessageChain
 from .core.prompts import (
     format_meme_placeholder_injection,
@@ -2733,7 +2733,7 @@ class Core(Star):
             logger.error(f"[Fiscok's][image] 发送{label}失败: {e}", exc_info=True)
 
     async def _draw_and_send(self, umo: str, prompt: str):
-        """后台调用生图 API，成功后再单独发送生成结果"""
+        """后台调用 Wiro MCP 生图，成功后再单独发送生成结果"""
         try:
             config = self.config.get('image_gen_config', {})
             reference = resolve_reference_image(
@@ -2742,6 +2742,7 @@ class Core(Star):
                 config,
             )
             path = await generate_image(
+                self.context,
                 config,
                 prompt,
                 Path(self.data_manager.generated_image_root),
