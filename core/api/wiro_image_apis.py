@@ -46,6 +46,18 @@ _SUFFIX_MIME = {
 # Wiro 任务终态（task_error 不是终态，需继续等待）
 _TERMINAL_STATES = {'task_postprocess_end', 'task_cancel', 'task_canceled'}
 
+# 部分生图模型对「少女」等词敏感，容易在结果里被夹掉，发送前统一换成中性表述
+_PROMPT_REPLACEMENTS = (
+    ('少女', '年轻女性'),
+)
+
+
+def _sanitize_prompt(prompt: str) -> str:
+    for source, target in _PROMPT_REPLACEMENTS:
+        prompt = prompt.replace(source, target)
+    return prompt
+
+
 
 def _task_state(task: Dict[str, Any]) -> str:
     return str(task.get('status') or '').strip().lower()
@@ -392,6 +404,7 @@ async def generate_image(
     prefix = str(config.get('prompt_prefix') or '').strip()
     if prefix:
         prompt = f"{prefix}，{prompt}"
+    prompt = _sanitize_prompt(prompt)
 
     total_timeout = float(config.get('wait_timeout', 120) or 120)
     total_timeout = max(10.0, min(3600.0, total_timeout))
