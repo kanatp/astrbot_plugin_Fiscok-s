@@ -896,7 +896,6 @@ class SuzuBridge:
                             gen_cfg,
                         )
                         gen_path = await generate_image(
-                            self.plugin.context,
                             gen_cfg,
                             prompt,
                             Path(self.plugin.data_manager.generated_image_root),

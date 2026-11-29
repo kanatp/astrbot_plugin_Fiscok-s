@@ -103,7 +103,7 @@
     }
   },
   "image_gen_config": {
-    "description": "生图（通过 AstrBot 已连接的 Wiro MCP 服务，模型判断对方想看画时调用）",
+    "description": "生图（直连 Wiro REST，模型判断对方想看画时调用）",
     "type": "object",
     "items": {
       "available": {
@@ -111,26 +111,20 @@
         "type": "bool",
         "default": false
       },
-      "mcp_server_name": {
-        "description": "Wiro MCP 服务名（AstrBot 工具页里的 MCP 名称）",
-        "type": "string",
-        "default": "",
-        "hint": "留空则自动使用第一个提供 run_model 的 MCP 服务；连接多个 MCP 时建议填写，如 wiro"
-      },
       "model": {
         "description": "Wiro 模型 slug（owner/model 小写格式）",
         "type": "string",
         "default": "bytedance/seedream-5-5",
-        "hint": "例如 bytedance/seedream-5-5、google/nano-banana-2、bytedance/seedream-v4-5；可用 Wiro 的 search_models 查确切 slug；留空则不启用"
+        "hint": "例如 bytedance/seedream-5-5、bytedance/seedream-5-5-uncensored-advanced、google/nano-banana-2；可在 Wiro 模型页确认确切 slug；留空则不启用"
       },
       "params": {
-        "description": "额外模型参数（JSON 对象，会与 prompt 合并后传给 run_model）",
+        "description": "额外模型参数（JSON 对象，会与 prompt 合并后随请求发送）",
         "type": "text",
         "default": "",
-        "hint": "例如 {\"aspectRatio\": \"3:4\"}；参数名因模型而异，可先用 Wiro 的 get_model_schema 查看；字符串里可写 {prompt} 引用画面描述"
+        "hint": "例如 {\"width\": 1024, \"height\": 1024}；参数名因模型而异，可参考 Wiro 模型页的 Parameters；字符串里可写 {prompt} 引用画面描述"
       },
       "reference_enabled": {
-        "description": "生图时携带人设参考图（先上传到 Wiro 文件系统，再作为模型输入）",
+        "description": "生图时携带人设参考图（本地图片直接随请求上传）",
         "type": "bool",
         "default": true
       },
@@ -143,18 +137,24 @@
         "description": "参考图对应的模型参数名",
         "type": "string",
         "default": "inputImage",
-        "hint": "常见 inputImage（combinefileinput）或 inputImageUrl（fileinput）；具体以 Wiro get_model_schema 为准；若 params 里已写该参数则不会重复上传"
+        "hint": "以 Wiro 模型页的 Parameters 为准，例如 inputImage / inputImageUrl / image；若 params 里已写该参数则不会重复携带"
+      },
+      "reference_param_type": {
+        "description": "参考图参数类型（决定直连时如何随请求携带图片）",
+        "type": "string",
+        "default": "combinefileinput",
+        "hint": "combinefileinput=图片直接放在参数名同名字段（如 inputImage）；fileinput=图片放同名字段、同时带一个空的 参数名Url 字段（如 inputImage + inputImageUrl）"
       },
       "api_base": {
-        "description": "Wiro REST 基础地址（仅用于上传参考图）",
+        "description": "Wiro REST 基础地址",
         "type": "string",
         "default": "https://api.wiro.ai/v1"
       },
       "wiro_api_key": {
-        "description": "Wiro API Key（上传人设参考图用；MCP 已鉴权时仍需单独填写）",
+        "description": "Wiro API Key（生图必需）",
         "type": "string",
         "default": "",
-        "hint": "不填则跳过参考图上传，退回纯文生图"
+        "hint": "在 Wiro 控制台的 API Keys 页面获取；留空则无法生图"
       },
       "wiro_api_secret": {
         "description": "Wiro API Secret（仅签名鉴权项目需要）",
