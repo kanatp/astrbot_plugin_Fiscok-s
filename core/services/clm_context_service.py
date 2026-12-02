@@ -233,9 +233,10 @@ class CLMContextService:
                 self.save_context_file(cf)
                 return False
 
+            bot_name = self.plugin._get_bot_display_name(umo) if hasattr(self.plugin, "_get_bot_display_name") else "你"
             lines = []
             for m in recent_contexts:
-                role = "用户" if m.get("role") == "user" else "我"
+                role = "用户" if m.get("role") == "user" else f"机器人（{bot_name}）"
                 lines.append(f"{role}：{m.get('content')}")
             recent_dialogue = "\n".join(lines)
 

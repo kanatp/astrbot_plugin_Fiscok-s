@@ -649,8 +649,9 @@ class Core(Star):
         elif not proactive_config.get('available', False):
             return
 
-        sender_id = event.get_sender_id()
-        if not sender_id or sender_id == event.get_self_id():
+        sender_id = str(event.get_sender_id() or "").strip()
+        self_id = str(event.get_self_id() or "").strip()
+        if not sender_id or (self_id and sender_id == self_id):
             return
         # 私聊主动仅对白名单用户生效（留空表示不限制）
         if is_private and not self._is_user_allowed(sender_id, proactive_config):
@@ -662,8 +663,15 @@ class Core(Star):
 
         umo = event.unified_msg_origin
         self._group_last_activity[umo] = time.time()
+
+        # 准确记录发言人称谓（带（对方）/（群友）后缀），避免在主动发言时和机器人自身混淆
+        sender_name = event.get_sender_name() or ('对方' if is_private else '群友')
+        if is_private and hasattr(self, "nickname_service") and self.nickname_service:
+            sender_name = self.nickname_service.get_anchored_nickname(sender_id, sender_name)
+        label = f"{sender_name}（对方）" if is_private else f"{sender_name}（群友）"
+
         self._append_group_line(
-            umo, event.get_sender_name() or '群友', message, proactive_config
+            umo, label, message, proactive_config
         )
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=sys.maxsize - 10)
@@ -1366,9 +1374,29 @@ class Core(Star):
             if role not in ('user', 'assistant'):
                 continue
             text = self._history_text(record.get('content'))
+            text = _strip_internal_leaks(text)
             if text:
-                contexts.append({'role': role, 'content': text})
+                sender_name = str(record.get('name') or record.get('sender_name') or '').strip()
+                item: Dict[str, str] = {'role': role, 'content': text}
+                if sender_name:
+                    item['name'] = sender_name
+                contexts.append(item)
         return contexts[-limit:]
+
+    def _get_bot_display_name(self, umo: str = "") -> str:
+        """获取机器人的展示名称（优先从当前人设获取，如小铃、鱼豆腐）"""
+        try:
+            persona_mgr = getattr(self.context, "persona_manager", None)
+            if persona_mgr:
+                personas = getattr(persona_mgr, "personas_v3", None)
+                if personas and isinstance(personas, list) and personas[0].get("name"):
+                    return str(personas[0]["name"]).strip()
+                default_p = getattr(persona_mgr, "default_persona", None)
+                if isinstance(default_p, dict) and default_p.get("name"):
+                    return str(default_p["name"]).strip()
+        except Exception:
+            pass
+        return "我"
 
     async def _append_assistant_history(self, umo: str, text: str) -> None:
         """把主动发言写回 AstrBot 同一会话历史，保证后续正常对话能看到这句话"""
@@ -1672,10 +1700,13 @@ class Core(Star):
             except Exception as e:
                 logger.warning(f"[Fiscok's][proactive] 处理群聊 {umo} 主动发言失败: {e}")
 
-    async def _recent_for_proactive(self, umo: str, cfg: Dict, is_private: bool) -> List[str]:
+    async def _recent_for_proactive(
+        self, umo: str, cfg: Dict, is_private: bool, bot_name: str = "你", user_name: str = "对方"
+    ) -> List[str]:
         """
         主动发言的近期上下文：优先用 AstrBot 同一会话历史（与正常聊天一致），
         没有历史时回退到插件自己的最近消息缓冲。
+        严格使用清晰角色前缀（你（bot_name） vs user_name（对方/群友）），杜绝模型角色混淆。
         """
         max_chars = int(cfg.get('recent_line_chars', 80) or 0)
         limit = int(cfg.get('recent_lines', 8) or 8)
@@ -1685,11 +1716,26 @@ class Core(Star):
         except Exception:
             contexts = []
         for item in contexts:
-            speaker = '我' if item['role'] == 'assistant' else ('对方' if is_private else '群友')
-            text = item['content']
+            text = item.get('content') or ''
+            text = _strip_internal_leaks(text)
+            if not text:
+                continue
             if max_chars > 0 and len(text) > max_chars:
                 text = text[:max_chars] + '…'
+
+            if item.get('role') == 'assistant':
+                speaker = f"你（{bot_name}）"
+            else:
+                if is_private:
+                    speaker = f"{user_name}（对方）"
+                else:
+                    sender = item.get('name') or user_name or '群友'
+                    speaker = f"{sender}（群友）"
+
+            # 避免出现诸如 "小明（群友）：[小明]: 你好" 的二次重复
+            text = re.sub(r'^[\[【].+?[\]】]\s*[:：]?\s*', '', text)
             lines.append(f"{speaker}：{text}")
+
         if not lines:
             lines = list(self._group_recent.get(umo, []))
         return lines
@@ -1697,7 +1743,14 @@ class Core(Star):
     async def _generate_proactive_text(self, umo: str, state: Dict, cfg: Dict) -> str:
         """结合人格、情绪、好感度、时间与会话记录生成一条主动消息"""
         is_private = bool(state.get('is_private'))
-        recent = await self._recent_for_proactive(umo, cfg, is_private)
+        bot_name = self._get_bot_display_name(umo)
+        user_name = state.get('nickname') or ('对方' if is_private else '群友')
+        if is_private and state.get('sender_id') and hasattr(self, "nickname_service") and self.nickname_service:
+            user_name = self.nickname_service.get_anchored_nickname(state['sender_id'], user_name)
+
+        recent = await self._recent_for_proactive(
+            umo, cfg, is_private, bot_name=bot_name, user_name=user_name
+        )
         if not recent:
             return ''
 
@@ -1742,6 +1795,9 @@ class Core(Star):
         # 与正常对话共用同一份知识库：检索话题记忆/个人记忆
         query = ''
         for line in reversed(recent):
+            if '（对方）：' in line or '（群友）：' in line:
+                query = line.split('：', 1)[-1].strip()
+                break
             for prefix in ('对方：', '群友：'):
                 if line.startswith(prefix):
                     query = line[len(prefix):]
@@ -1751,7 +1807,7 @@ class Core(Star):
         knowledge = await self.knowledge_injection(
             umo,
             query or (recent[-1] if recent else ''),
-            nickname=state.get('nickname', '') or '对方',
+            nickname=user_name,
             is_group=not is_private,
             owner_id=str(state.get('sender_id') or ''),
         )
@@ -1780,7 +1836,8 @@ class Core(Star):
             time_desc=self._describe_now(user_id=str(state.get('sender_id') or '')),
             recent=recent,
             last_messages=list(state.get('last_messages', [])),
-            nickname=state.get('nickname', ''),
+            nickname=user_name,
+            bot_name=bot_name,
             is_private=is_private,
         )
         if not text:
@@ -1838,7 +1895,8 @@ class Core(Star):
 
         logger.info(f"[Fiscok's][proactive] 主动发言：{text[:60]}")
         self._group_last_activity[umo] = time.time()
-        self._append_group_line(umo, '我', text, cfg)
+        bot_name = self._get_bot_display_name(umo)
+        self._append_group_line(umo, f"你（{bot_name}）", text, cfg)
         # 写回同一份 AstrBot 会话历史，后续正常对话和下一次主动发言都能看到
         await self._append_assistant_history(umo, text)
 
@@ -2112,7 +2170,8 @@ class Core(Star):
             self._group_last_activity[umo] = now
 
             if reply:
-                self._append_group_line(umo, '我', reply, proactive_config)
+                bot_name = self._get_bot_display_name(umo)
+                self._append_group_line(umo, f"你（{bot_name}）", reply, proactive_config)
 
             if not reply:
                 return

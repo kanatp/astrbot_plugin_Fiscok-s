@@ -172,17 +172,18 @@ def format_topic_tracking_prompt(topic: str, recent: str, nickname: str, message
 
 # ==================== 主动发起聊天（冷场救场）相关提示词 ====================
 
-def format_proactive_chat_prompt(time_desc: str, recent: str, last: str) -> str:
+def format_proactive_chat_prompt(time_desc: str, recent: str, last: str, bot_name: str = "你") -> str:
     """格式化主动发起聊天提示词"""
     return render_prompt(
         "proactive_chat_prompt",
         time_desc=time_desc or "某个时间",
         recent=recent or "（无）",
         last=last or "（无）",
+        bot_name=bot_name or "你",
     )
 
 
-def format_private_proactive_chat_prompt(time_desc: str, nickname: str, recent: str, last: str) -> str:
+def format_private_proactive_chat_prompt(time_desc: str, nickname: str, recent: str, last: str, bot_name: str = "你") -> str:
     """格式化私聊主动发起（陪伴向）提示词"""
     return render_prompt(
         "private_proactive_chat_prompt",
@@ -190,6 +191,7 @@ def format_private_proactive_chat_prompt(time_desc: str, nickname: str, recent: 
         nickname=nickname or "对方",
         recent=recent or "（无）",
         last=last or "（无）",
+        bot_name=bot_name or "你",
     )
 
 

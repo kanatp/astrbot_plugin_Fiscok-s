@@ -45,6 +45,7 @@ async def generate_proactive_message(
     recent: List[str],
     last_messages: List[str],
     nickname: str = '',
+    bot_name: str = '你',
     is_private: bool = False,
     timeout: float = 20.0,
 ) -> Optional[str]:
@@ -65,12 +66,14 @@ async def generate_proactive_message(
                 nickname,
                 "\n".join(recent) if recent else "（无）",
                 "\n".join(last_messages) if last_messages else "（无）",
+                bot_name=bot_name,
             )
         else:
             prompt = format_proactive_chat_prompt(
                 time_desc,
                 "\n".join(recent) if recent else "（无）",
                 "\n".join(last_messages) if last_messages else "（无）",
+                bot_name=bot_name,
             )
 
         response = await asyncio.wait_for(
