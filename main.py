@@ -707,12 +707,26 @@ class Core(Star):
     @filter.on_llm_request()
     async def on_llm_request_progression_protocol_hook(self, event: AstrMessageEvent, req: ProviderRequest):
         """
-        在 LLM 请求阶段注入连续任务自主行进协议说明
+        在 LLM 请求阶段注入连续任务自主行进协议说明（条件式动态装配：仅在已有行进任务或用户有多步推进意图时注入，避免闲聊膨胀）
         """
         prog_cfg = self.config.get('topic_progression_config', {})
         if not prog_cfg.get('available', True):
             return
         if event.get_group_id() and not prog_cfg.get('allow_group', True):
+            return
+
+        umo = event.unified_msg_origin
+        is_active = hasattr(self, "progression_service") and self.progression_service.is_active(umo)
+        user_msg = (event.message_str or "").strip()
+        needs_prog = is_active or (
+            len(user_msg) >= 4 and any(
+                kw in user_msg for kw in (
+                    "讲个故事", "继续讲", "讲故事", "长篇", "推演", "方案",
+                    "分步", "带我", "持续", "监督我", "打卡", "多阶段", "每天提醒"
+                )
+            )
+        )
+        if not needs_prog:
             return
 
         protocol = self.prompt_library.get('topic_progression_protocol')
@@ -811,7 +825,7 @@ class Core(Star):
     @filter.on_llm_request()
     async def on_llm_request_persona_image_hook(self, event: AstrMessageEvent, req: ProviderRequest):
         """
-        把可用人设图清单注入提示词，让模型在对方想看立绘/照片时自行决定发图
+        把可用人设图清单注入提示词（意图感知装配：有看图意图时注入清单，平时仅注入极简规则，节省 400+ Token）
         """
         image_config = self.config.get('persona_image_config', {})
         if not image_config.get('available', False):
@@ -824,12 +838,28 @@ class Core(Star):
             images = list_persona_images(Path(self.plugin_data_path), image_config)
             if not images:
                 return
-            placeholder_tag = str(image_config.get('placeholder_tag') or 'pic').strip() or 'pic'
-            injection = format_persona_image_injection(
-                placeholder_tag,
-                format_image_list(images, image_config.get('max_items', 20)),
+
+            user_msg = (event.message_str or "").strip()
+            has_visual_intent = any(
+                kw in user_msg for kw in (
+                    "照", "自拍", "立绘", "样子", "长相", "穿", "长啥样", "看看你",
+                    "发张图", "发图", "好看", "生活照", "衣服", "jk", "女仆", "裙子"
+                )
             )
-            req.system_prompt = f"{req.system_prompt or ''}\n{injection}"
+
+            placeholder_tag = str(image_config.get('placeholder_tag') or 'pic').strip() or 'pic'
+            if has_visual_intent:
+                # 用户有明显看图意图，注入可用生活照清单
+                injection = format_persona_image_injection(
+                    placeholder_tag,
+                    format_image_list(images, image_config.get('max_items', 12)),
+                )
+                req.system_prompt = f"{req.system_prompt or ''}\n{injection}"
+            else:
+                # 普通闲聊仅注入极简一行规则，节省大量注意力与 Token
+                sample_ids = "/".join([img["id"] for img in images[:3]])
+                compact_hint = f"可分享生活照 [{placeholder_tag}:图ID]（如 {sample_ids}），仅在分享自己生活或对方想看时附带，非必要不用。"
+                req.system_prompt = f"{req.system_prompt or ''}\n{compact_hint}"
         except Exception as e:
             logger.warning(f"[Fiscok's][image] 注入人设图清单失败，不影响主请求: {e}")
 
@@ -1829,6 +1859,24 @@ class Core(Star):
             except Exception:
                 pass
 
+        # 主动搭话中的表情包支持（按概率轻量注入）
+        meme_config = self.config.get('meme_config', {})
+        if meme_config.get('meme_available', False) and random.random() < float(meme_config.get('emoji_attach_positive', 0.6) or 0.6):
+            m_tag = str(meme_config.get('placeholder_tag') or 'meme').strip() or 'meme'
+            persona_prompt = (
+                f"{persona_prompt}\n\n"
+                f"在句末可顺手附带一个贴合情绪的表情包 [{m_tag}:开心/难过/惊讶/无语/愤怒/困惑/害羞/搞笑]，非必要不用。"
+            ).strip()
+
+        # 主动搭话中的 AI 生图支持（想向对方主动分享画作或眼前画面）
+        gen_config = self.config.get('image_gen_config', {})
+        if gen_config.get('available', False) and str(gen_config.get('model') or '').strip():
+            d_tag = str(gen_config.get('placeholder_tag') or 'draw').strip() or 'draw'
+            persona_prompt = (
+                f"{persona_prompt}\n\n"
+                f"若你想向对方主动分享自己画好的画、眼前的生动美景或想象画面，可在句末附带生图占位符 [{d_tag}:生动详细的画面描述]（非必要不用）。"
+            ).strip()
+
         text = await generate_proactive_message(
             self.context,
             provider_id=cfg.get('llm_provider_id', ''),
@@ -1853,15 +1901,34 @@ class Core(Star):
         return text
 
     async def _send_proactive(self, umo: str, text: str, cfg: Dict, is_private: bool = False) -> bool:
-        """发送主动消息；开启分段发送时按换行拆成多条，更像真人。
-        返回是否发送成功"""
-        # 主动发言不经过主流程的消息装饰钩子，这里同样清理内部提示
-        text = _strip_internal_leaks(text)
+        """发送主动消息；支持多模态（文本、表情包、人设生活照、Venice 生图）与分段发送"""
         if not text:
             return False
 
-        # 解析并分离主动分享的人设生活随拍照
         images_to_send = []
+        memes_to_send = []
+        draw_requests = []
+
+        # 1. 提取并分离表情包
+        meme_config = self.config.get('meme_config', {})
+        if meme_config.get('meme_available', False):
+            m_tag = str(meme_config.get('placeholder_tag') or 'meme').strip() or 'meme'
+            text, emotions, _ = self._extract_meme_tags(text, m_tag)
+            for emo in emotions:
+                meme = self.data_manager.find_meme_by_emotion(emo)
+                if meme:
+                    p = self.data_manager.meme_library_root / meme.get('filename', '')
+                    if p.exists():
+                        memes_to_send.append(str(p))
+
+        # 2. 提取并分离生图请求
+        gen_config = self.config.get('image_gen_config', {})
+        if gen_config.get('available', False) and str(gen_config.get('model') or '').strip():
+            d_tag = str(gen_config.get('placeholder_tag') or 'draw').strip() or 'draw'
+            text, draws, _ = self._extract_draw_prompt_tags(text, d_tag, limit=1)
+            draw_requests.extend(draws)
+
+        # 3. 提取并分离人设生活随拍照
         image_config = self.config.get('persona_image_config', {})
         if is_private and image_config.get('available', False):
             tag = str(image_config.get('placeholder_tag') or 'pic').strip() or 'pic'
@@ -1872,7 +1939,11 @@ class Core(Star):
                     img = resolve_persona_image(images, key)
                     if img:
                         images_to_send.append(img['path'])
-            text = text.strip()
+
+        # 4. 防御性清除内部泄漏与多余空标签
+        text = _strip_internal_leaks(text).strip()
+        if not text:
+            return False
 
         seg_cfg = self.config.get('segmented_parser_config', {})
         if seg_cfg.get('available', False):
@@ -1883,9 +1954,11 @@ class Core(Star):
             interval = 0
 
         sent = 0
+        total_delay = 0.0
         for index, line in enumerate(lines):
             if index and interval > 0:
                 await asyncio.sleep(interval)
+                total_delay += interval
             if await self.context.send_message(umo, MessageChain().message(line)):
                 sent += 1
 
@@ -1900,9 +1973,18 @@ class Core(Star):
         # 写回同一份 AstrBot 会话历史，后续正常对话和下一次主动发言都能看到
         await self._append_assistant_history(umo, text)
 
-        # 发送附带的主动生活随拍
+        # 5. 异步发送多模态附件（表情包、生活随拍、Venice生图）
+        post_delay = 0.4
+        for meme_path in memes_to_send:
+            asyncio.create_task(self._send_meme_separately(umo, meme_path, delay=post_delay))
+            post_delay += 0.35
+
         for img_path in images_to_send:
-            await self._send_image_separately(umo, img_path, label='生活随拍', delay=0.6)
+            asyncio.create_task(self._send_image_separately(umo, img_path, label='生活随拍', delay=post_delay))
+            post_delay += 0.4
+
+        for prompt in draw_requests:
+            asyncio.create_task(self._draw_and_send(umo, prompt))
 
         # 若开启了话题跟踪，把这次主动发言也作为一个话题起点（话题跟踪仅针对群聊）
         track_config = self.config.get('topic_tracking_config', {})
