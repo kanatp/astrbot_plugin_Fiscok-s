@@ -102,11 +102,11 @@ def _strip_internal_leaks(text: str) -> str:
     text = _INTERNAL_REMINDER_TAG.sub('', text)
     for pattern in _INTERNAL_META_LINES:
         text = pattern.sub('', text)
-    # 防御性清理未闭合或缺失冒号的占位符（如 [draw]描述, [pic:id], [meme:情绪], [表情:情绪] 等）
-    text = re.sub(r'[\[【](?:draw|pic|meme|表情|表情包|emoji)\s*[:：].*?[\]】]', '', text, flags=re.I)
-    text = re.sub(r'\[(?:draw|pic|meme|表情|表情包|emoji)\].*?(?=(?:\n|$))', '', text, flags=re.I)
-    text = re.sub(r'\[/(?:draw|pic|meme|表情|表情包|emoji)\]', '', text, flags=re.I)
-    text = re.sub(r'[\[【](?:draw|pic|meme|表情|表情包|emoji)\s*[:：]?\s*[\]】]', '', text, flags=re.I)
+    # 防御性清理未闭合或缺失冒号的占位符（如 [draw]描述, [pic:id], [meme:情绪], [coyote:wave] 等）
+    text = re.sub(r'[\[【](?:draw|pic|meme|表情|表情包|emoji|coyote)\s*[:：].*?[\]】]', '', text, flags=re.I)
+    text = re.sub(r'\[(?:draw|pic|meme|表情|表情包|emoji|coyote)\].*?(?=(?:\n|$))', '', text, flags=re.I)
+    text = re.sub(r'\[/(?:draw|pic|meme|表情|表情包|emoji|coyote)\]', '', text, flags=re.I)
+    text = re.sub(r'[\[【](?:draw|pic|meme|表情|表情包|emoji|coyote)\s*[:：]?\s*[\]】]', '', text, flags=re.I)
     # 防御性清理可能残留的任务控制标记
     text = re.sub(r'\[(?:CONTINUE|WAIT|PAUSE|DONE)\s*[:：]?.*?\]', '', text, flags=re.I)
     # 彻底清理孤立的空方括号或空中文括号（如 [] 或 【】 或 [ ] 等）
@@ -115,7 +115,7 @@ def _strip_internal_leaks(text: str) -> str:
     return text
 
 
-@register("Fiscok-s Plugins", "Fiscok", "Fiscok自用插件", "3.4")
+@register("Fiscok-s Plugins", "Fiscok", "Fiscok自用插件", "3.5")
 class Core(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -1677,9 +1677,10 @@ class Core(Star):
                     sender_id = state.get('sender_id', '')
                     if not self._is_user_allowed(sender_id, cfg):
                         continue
-                    # 检查是否处于 PC 在场状态，若在场则抑制手机 QQ 私聊主动打扰
-                    if hasattr(self, "presence_service") and self.presence_service.should_suppress_qq_proactive(sender_id):
-                        logger.info(f"[Fiscok's][proactive] 用户 {sender_id} 处于 PC 在场状态，抑制 QQ 私聊主动打扰")
+                    # 检查是否处于 PC 在场状态，若配置了在场避让且在场则抑制手机 QQ 私聊主动打扰
+                    suppress_enabled = bool(cfg.get('suppress_on_desktop_presence', True))
+                    if hasattr(self, "presence_service") and self.presence_service.should_suppress_qq_proactive(sender_id, suppress_enabled):
+                        logger.info(f"[Fiscok's][proactive] 用户 {sender_id} 处于 PC 在场状态，根据配置抑制 QQ 私聊主动打扰")
                         continue
                     min_silence = float(cfg.get('private_min_silence_minutes', 120) or 0) * 60
                     daily_limit = int(cfg.get('private_daily_limit', 3) or 0)
@@ -1901,7 +1902,7 @@ class Core(Star):
         return text
 
     async def _send_proactive(self, umo: str, text: str, cfg: Dict, is_private: bool = False) -> bool:
-        """发送主动消息；支持多模态（文本、表情包、人设生活照、Venice 生图）与分段发送"""
+        """发送主动消息；支持多模态（文本、表情包、人设生活照、Wiro 生图）与分段发送"""
         if not text:
             return False
 
@@ -1973,7 +1974,7 @@ class Core(Star):
         # 写回同一份 AstrBot 会话历史，后续正常对话和下一次主动发言都能看到
         await self._append_assistant_history(umo, text)
 
-        # 5. 异步发送多模态附件（表情包、生活随拍、Venice生图）
+        # 5. 异步发送多模态附件（表情包、生活随拍、Wiro 生图）
         post_delay = 0.4
         for meme_path in memes_to_send:
             asyncio.create_task(self._send_meme_separately(umo, meme_path, delay=post_delay))
@@ -2737,6 +2738,57 @@ class Core(Star):
             event.set_extra('_draw_requests', [])
         except Exception as e:
             logger.error(f"[Fiscok's][image] 发送图片时出错: {e}", exc_info=True)
+
+    @filter.on_decorating_result()
+    async def on_decorating_result_live2d_coyote_sync_hook(self, event: AstrMessageEvent):
+        """
+        QQ 消息实时同步至 Live2D 桌面端，联动触发 DG-Lab 郊狼脉冲发生器与动作响应
+        """
+        if event.get_extra("_suzu_pipeline"):
+            return
+        bridge = getattr(self, "suzu_bridge", None)
+        if not bridge or getattr(bridge, "_runner", None) is None:
+            return
+
+        result = event.get_result()
+        if result is None or not result.is_model_result() or not result.chain:
+            return
+
+        sender_id = str(event.get_sender_id() or "")
+        # 如果桌面端在场（5分钟内有交互）或命中绑定的 QQ：
+        is_desktop_active = self.presence_service.is_desktop_active(sender_id) if hasattr(self, "presence_service") else False
+        is_bound_qq = bool(self.suzu_bridge.memory_qq and sender_id == self.suzu_bridge.memory_qq)
+        if not is_desktop_active and not is_bound_qq:
+            return
+
+        bot_reply = ""
+        for comp in result.chain:
+            if isinstance(comp, Plain):
+                bot_reply += (comp.text or "")
+        bot_reply = bot_reply.strip()
+        if not bot_reply:
+            return
+
+        user_msg = str(event.message_str or "").strip()
+        nickname = self.nickname_service.get_anchored_nickname(sender_id, event.get_sender_name() or "对方")
+        scope_key = self.emotion_service.get_scope_key(event) if hasattr(self, "emotion_service") else sender_id
+        emotion = self.get_current_emotion(scope_key) if hasattr(self, "get_current_emotion") else ""
+        affinity = self.data_manager.get_user_affinity(sender_id, nickname)
+        bond_stage = ""
+        if hasattr(self, "emotion_service") and self.emotion_service:
+            bond_stage, _ = self.emotion_service.get_bond_stage(affinity)
+
+        asyncio.create_task(
+            self.suzu_bridge.on_qq_chat_event(
+                user_id=sender_id,
+                nickname=nickname,
+                user_message=user_msg,
+                bot_reply=bot_reply,
+                emotion=emotion,
+                affinity=affinity,
+                bond_stage=bond_stage,
+            )
+        )
 
     @filter.on_decorating_result()
     async def on_decorating_result_split_hook(self, event: AstrMessageEvent):

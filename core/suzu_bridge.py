@@ -159,6 +159,8 @@ class SuzuBridge:
         self._action_catalogs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         # 聊天房多模态消息流历史（供 Live2D 桌面端以聊天气泡流呈现图文混排）
         self._room_message_history: List[Dict[str, Any]] = []
+        # SSE 长连接客户端队列（供桌面端实时无延迟接收 QQ 对话与郊狼脉冲事件）
+        self._sse_clients: List[asyncio.Queue] = []
         # 插件 WebUI（密码会话）；初始化失败时降级为纯桥接，不影响桌面端使用。
         self.webui = None
         try:
@@ -275,6 +277,9 @@ class SuzuBridge:
         app.router.add_post("/suzu/persona/evolve", self._persona_evolve)
         app.router.add_get("/suzu/asset/{kind}/{filename}", self._serve_asset)
         app.router.add_get("/suzu/room/messages", self._room_messages)
+        app.router.add_get("/suzu/room/stream", self._room_stream)
+        app.router.add_post("/suzu/coyote/trigger", self._coyote_trigger_api)
+        app.router.add_post("/suzu/coyote/wave", self._coyote_wave_api)
         if self.webui is not None:
             self.webui.register(app)
 
@@ -823,6 +828,30 @@ class SuzuBridge:
         if uses_action_catalog(capabilities):
             sequence = await self._plan_chat_actions(capabilities, reply, user_text, planner_clipped)
         actions = sequence_actions(sequence) if sequence else []
+
+        # 智能计算 DG-Lab 郊狼脉冲动作与参数
+        coyote_payload = self._calculate_coyote_payload(
+            user_text=user_text,
+            bot_reply=reply,
+            emotion=emotion,
+            affinity=affinity,
+        )
+        coyote_action = {
+            "type": "coyote",
+            "channel": coyote_payload["channel"],
+            "strength": coyote_payload["strength"],
+            "pattern": coyote_payload["pattern"],
+            "durationMs": coyote_payload["durationMs"],
+        }
+        if capabilities.get("coyote", {}).get("enabled"):
+            actions.append(coyote_action)
+            if sequence:
+                sequence.insert(0, {
+                    "type": "action",
+                    "action": coyote_action,
+                    "waitForCompletion": False,
+                })
+
         if request_id:
             self._remember_actions(scope, request_id, actions, sequence)
 
@@ -942,6 +971,7 @@ class SuzuBridge:
             "emotion": emotion,
             "affinity": affinity,
             "bondStage": bond_stage,
+            "coyote": coyote_payload,
             "visionUsed": bool(vision_used),
             "actions": actions,
             "warnings": list(warnings),
@@ -1028,6 +1058,251 @@ class SuzuBridge:
         ][-limit:]
         return _json({"ok": True, "messages": items})
 
+    def _calculate_coyote_payload(
+        self,
+        user_text: str,
+        bot_reply: str,
+        emotion: str = "",
+        affinity: int = 0,
+    ) -> Dict[str, Any]:
+        """根据 QQ 消息内容、模型回复、情绪与好感度，智能计算 DG-Lab 郊狼（Coyote）脉冲参数与 customWave 自定义时间轴"""
+        # 基础强度：根据好感度平滑微调（15% ~ 30%）
+        base_strength = 15 + int((max(0, min(100, affinity)) / 100.0) * 15)
+        pattern = "breathe"
+        duration_ms = 1200
+        reason = "normal_chat"
+
+        lower_u = (user_text or "").lower()
+        lower_r = (bot_reply or "").lower()
+
+        from .coyote_waveforms import generate_preset_wave, extract_coyote_tag
+        _, explicit_preset = extract_coyote_tag(bot_reply)
+        custom_wave = None
+
+        if explicit_preset:
+            custom_wave = generate_preset_wave(explicit_preset, base_strength)
+            reason = f"tag_{explicit_preset}"
+            pattern = "wave"
+        elif any(w in lower_u or w in lower_r for w in ("心跳", "心动", "心跳漏拍")):
+            custom_wave = generate_preset_wave("heartbeat", base_strength)
+            reason = "heartbeat_effect"
+            pattern = "wave"
+        elif any(w in lower_u or w in lower_r for w in ("挑逗", "试探", "调戏", "撩拨", "撩")):
+            custom_wave = generate_preset_wave("tease", base_strength)
+            reason = "tease_effect"
+            pattern = "wave"
+        elif any(w in lower_u or w in lower_r for w in ("惩罚", "电我", "电一下", "不听话", "错了", "求饶", "受罚", "警告", "咬")):
+            base_strength = min(45, base_strength + 20)
+            custom_wave = generate_preset_wave("punish_burst", base_strength)
+            pattern = "pulse"
+            duration_ms = 2000
+            reason = "penalty_command"
+        elif any(w in lower_u or w in lower_r for w in ("潮汐", "浪涌", "海浪", "波浪")):
+            custom_wave = generate_preset_wave("tide", base_strength)
+            reason = "tide_effect"
+            pattern = "wave"
+        elif emotion in ("生氣", "愤怒", "生气", "发怒"):
+            pattern = "continuous"
+            base_strength = min(40, base_strength + 15)
+            duration_ms = 1800
+            reason = "bot_angry"
+        elif emotion in ("开心", "兴奋", "喜悦"):
+            pattern = "pulse"
+            duration_ms = 1000
+            reason = "bot_happy"
+        elif emotion in ("害羞", "脸红", "娇羞"):
+            custom_wave = generate_preset_wave("tremble", base_strength)
+            pattern = "wave"
+            duration_ms = 1600
+            reason = "bot_shy"
+        elif any(w in lower_u for w in ("喜欢你", "爱你", "亲亲", "抱抱", "摸摸", "乖", "贴贴")):
+            pattern = "breathe"
+            base_strength = max(10, base_strength - 5)
+            duration_ms = 1500
+            reason = "affection"
+
+        payload = {
+            "enabled": True,
+            "channel": "both",
+            "strength": base_strength,      # erdi_pet 核心字段
+            "intensity": base_strength,     # 兼容别名
+            "pattern": pattern,             # 'breathe' | 'pulse' | 'wave' | 'continuous'
+            "durationMs": duration_ms,
+            "reason": reason,
+        }
+        if custom_wave:
+            payload["customWave"] = custom_wave
+            payload["durationMs"] = sum(s.get("durationMs", 100) for s in custom_wave)
+        return payload
+
+    async def _room_stream(self, request: web.Request) -> web.StreamResponse:
+        """为 Live2D 桌面端提供超低延迟的 Server-Sent Events (SSE) 事件流（毫秒级同步 QQ 聊天与郊狼触发）"""
+        response = web.StreamResponse(
+            status=200,
+            reason="OK",
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+        await response.prepare(request)
+        queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+        self._sse_clients.append(queue)
+        logger.info(f"[Fiscok's][suzu] 桌面端已建立 SSE 实时长连接（当前客户端数: {len(self._sse_clients)}）")
+        try:
+            await response.write(b"data: {\"type\": \"connected\", \"message\": \"SSE stream active\"}\n\n")
+            while True:
+                data = await queue.get()
+                payload = f"data: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+                await response.write(payload)
+        except (asyncio.CancelledError, ConnectionResetError):
+            pass
+        finally:
+            if queue in self._sse_clients:
+                self._sse_clients.remove(queue)
+            logger.info(f"[Fiscok's][suzu] 桌面端 SSE 连接已关闭（剩余客户端数: {len(self._sse_clients)}）")
+        return response
+
+    def broadcast_event(self, data: Dict[str, Any]) -> None:
+        """向所有连接的 SSE 客户端广播实时事件"""
+        for q in list(self._sse_clients):
+            try:
+                q.put_nowait(data)
+            except Exception:
+                pass
+
+    async def on_qq_chat_event(
+        self,
+        *,
+        user_id: str,
+        nickname: str,
+        user_message: str,
+        bot_reply: str,
+        emotion: str = "",
+        affinity: int = 0,
+        bond_stage: str = "",
+        memes: Optional[List[str]] = None,
+        images: Optional[List[str]] = None,
+    ) -> None:
+        """当在真实 QQ 端完成一次对话时调用此方法：同步至桌面端事件流与郊狼脉冲"""
+        now = time.time()
+        coyote_info = self._calculate_coyote_payload(
+            user_text=user_message,
+            bot_reply=bot_reply,
+            emotion=emotion,
+            affinity=affinity,
+        )
+
+        event_payload = {
+            "event": "qq_chat",
+            "source": "qq",
+            "timestamp": now,
+            "userId": user_id,
+            "nickname": nickname,
+            "userMessage": user_message,
+            "botReply": bot_reply,
+            "emotion": emotion,
+            "affinity": affinity,
+            "bondStage": bond_stage,
+            "coyote": coyote_info,
+            "actions": [
+                {
+                    "type": "coyote",
+                    "channel": coyote_info["channel"],
+                    "intensity": coyote_info["intensity"],
+                    "pattern": coyote_info["pattern"],
+                    "durationMs": coyote_info["durationMs"],
+                }
+            ],
+        }
+
+        # 记录到滚动消息流
+        self._record_room_message({
+            "id": f"qq_u_{int(now * 1000)}",
+            "source": "qq",
+            "sender": "user",
+            "type": "text",
+            "text": user_message,
+            "timestamp": now,
+        })
+        self._record_room_message({
+            "id": f"qq_b_{int(now * 1000)}",
+            "source": "qq",
+            "sender": "bot",
+            "type": "text",
+            "text": bot_reply,
+            "emotion": emotion,
+            "affinity": affinity,
+            "coyote": coyote_info,
+            "timestamp": now,
+        })
+
+        # 广播给 SSE 客户端（桌面端 Live2D 即可在此毫秒级捕获并执行郊狼触发）
+        self.broadcast_event(event_payload)
+        logger.info(
+            f"[Fiscok's][coyote] QQ消息已同步至桌面端事件流: "
+            f"强度={coyote_info['intensity']}%, 模式={coyote_info['pattern']}, 原因={coyote_info['reason']}"
+        )
+
+    async def _coyote_trigger_api(self, request: web.Request) -> web.Response:
+        """手动或外部触发郊狼脉冲事件广播"""
+        payload = await _read_json(request)
+        intensity = int(payload.get("intensity", 20) or 20)
+        pattern = str(payload.get("pattern", "pulse") or "pulse")
+        channel = str(payload.get("channel", "both") or "both")
+        duration = int(payload.get("durationMs", 1000) or 1000)
+        reason = str(payload.get("reason", "api_trigger") or "api_trigger")
+
+        data = {
+            "event": "coyote_trigger",
+            "timestamp": time.time(),
+            "coyote": {
+                "enabled": True,
+                "channel": channel,
+                "strength": intensity,
+                "intensity": intensity,
+                "pattern": pattern,
+                "durationMs": duration,
+                "reason": reason,
+            },
+        }
+        self.broadcast_event(data)
+        return _json({"ok": True, "broadcasted": True, "coyote": data["coyote"]})
+
+    async def _coyote_wave_api(self, request: web.Request) -> web.Response:
+        """根据预设或自定义 steps 实时触发自定义波形广播"""
+        payload = await _read_json(request)
+        preset = str(payload.get("preset") or "").strip()
+        strength = int(payload.get("strength") or payload.get("intensity") or 25)
+        channel = str(payload.get("channel") or "both")
+        steps = payload.get("steps")
+
+        from .coyote_waveforms import generate_preset_wave
+        if isinstance(steps, list) and steps:
+            custom_wave = steps
+        else:
+            custom_wave = generate_preset_wave(preset or "heartbeat", strength)
+
+        duration_ms = sum(s.get("durationMs", 100) for s in custom_wave) if custom_wave else 1500
+        data = {
+            "event": "coyote_trigger",
+            "timestamp": time.time(),
+            "coyote": {
+                "enabled": True,
+                "channel": channel,
+                "strength": strength,
+                "intensity": strength,
+                "pattern": "wave",
+                "durationMs": duration_ms,
+                "customWave": custom_wave,
+                "reason": f"wave_api_{preset or 'custom'}",
+            },
+        }
+        self.broadcast_event(data)
+        return _json({"ok": True, "broadcasted": True, "coyote": data["coyote"]})
+
     # ---------------- 路由 ----------------
 
     async def _health(self, request: web.Request) -> web.Response:
@@ -1047,6 +1322,8 @@ class SuzuBridge:
                     "proactiveEvents": True,
                     "chatRoomMessages": True,
                     "assetServer": True,
+                    "sseStream": True,
+                    "coyoteLinkage": True,
                 },
                 "time": _iso_now(),
             }

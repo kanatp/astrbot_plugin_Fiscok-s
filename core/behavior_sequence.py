@@ -47,7 +47,7 @@ def uses_action_catalog(capabilities: Any) -> bool:
 
 
 # 模型常把动作直接写成步骤类型（{"type":"motion","name":...}），这里归一成标准 action 步骤。
-_ACTION_STEP_TYPES = ("motion", "intent", "expression", "pose", "attention")
+_ACTION_STEP_TYPES = ("motion", "intent", "expression", "pose", "attention", "coyote")
 
 
 def _finite(value: Any) -> bool:
@@ -113,6 +113,8 @@ def validate_sequence(
                     budget += 10000
                 elif action["type"] in ("expression", "pose", "attention"):
                     budget += min(10000, action.get("holdMs", 3000))
+                elif action["type"] == "coyote":
+                    budget += min(15000, action.get("durationMs", 2000))
             result.append(
                 {"type": "action", "action": action, "waitForCompletion": waiting}
             )

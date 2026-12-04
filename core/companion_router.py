@@ -423,6 +423,24 @@ def validate_actions(raw: Any, capabilities: Dict[str, Any]) -> Tuple[List[dict]
                         "holdMs": max(500, min(15000, hold)),
                         "strength": max(0.05, min(0.6, strength)),
                     }
+            elif kind == "coyote":
+                channel = action.get("channel", "both")
+                if channel in ("A", "B", "both"):
+                    strength = int(action.get("strength") or action.get("intensity") or 20)
+                    coyote_cap = capabilities.get("coyote") or {}
+                    max_safe = int(coyote_cap.get("maxSafeStrength") or 45)
+                    safe_strength = max(0, min(max_safe, strength))
+                    duration = max(100, min(10000, int(action.get("durationMs") or 1500)))
+                    pattern = str(action.get("pattern") or "pulse")
+                    if pattern not in ("breathe", "pulse", "wave", "continuous"):
+                        pattern = "pulse"
+                    accepted = {
+                        "type": "coyote",
+                        "channel": channel,
+                        "strength": safe_strength,
+                        "durationMs": duration,
+                        "pattern": pattern,
+                    }
             elif kind in ("interrupt", "reset"):
                 accepted = {"type": kind}
             if accepted is not None and kind in ("expression", "pose") and "holdMs" in action:

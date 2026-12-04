@@ -741,6 +741,11 @@
         "description": "每个私聊用户每天最多主动发消息次数（0 表示不限制）",
         "type": "int",
         "default": 3
+      },
+      "suppress_on_desktop_presence": {
+        "description": "桌面端在场时是否自动抑制手机QQ私聊主动找话（开启后若在电脑前，手机QQ不主动弹窗；关闭后手机QQ依然可主动发起消息并联动桌面郊狼）",
+        "type": "bool",
+        "default": true
       }
     }
   },

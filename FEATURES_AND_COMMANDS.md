@@ -68,7 +68,8 @@
 6. **双端协作、Live2D 聊天房多模态协议与 WebUI 面板**：
    * **Live2D 聊天房多模态模式**：协议端输出 `messages` 图文混排气泡流，将表情包、人设立绘照片及 Wiro 实时生图落地到桌面端；
    * **资产服务与消息轮询**：提供 `GET /suzu/asset/{kind}/{filename}` 图片托管服务及 `GET /suzu/room/messages` 消息流轮询接口；
-   * **Live2D 桌面端改造文档**：提供完整指引（`.trae/documents/live2d-chatroom-multimodal-upgrade.md`）；
+   * **DG-Lab 郊狼（Coyote）脉冲发生器双端联动与自定义波形引擎**：提供 `GET /suzu/room/stream` 毫秒级 SSE 长连接与 `core/coyote_waveforms.py` 自定义波形引擎，支持心跳漏拍、挑逗试探、惩罚三连、潮汐起伏、微颤酥麻、高潮巅峰等 25ms 精度插值时间轴（`customWave`），驱动真实物理脉冲盒释放细腻电击；提供 `POST /suzu/coyote/wave` 在线波形调试接口；
+   * **Live2D 桌面端改造文档**：提供完整指引（`.trae/documents/live2d-chatroom-multimodal-upgrade.md` 与 `.trae/documents/live2d-coyote-qq-linkage.md`）；
    * **WebUI 面板**：浏览器管理面板（`core/suzu_webui.py`），提供全量配置、状态监控、提示词在线编辑、记忆与账本在线管理。
 
 ---

@@ -44,11 +44,13 @@ class PresenceService:
             return False
         return (time.time() - state.get("last_active", 0)) <= threshold_seconds
 
-    def should_suppress_qq_proactive(self, user_id: str) -> bool:
+    def should_suppress_qq_proactive(self, user_id: str, suppress_enabled: bool = True) -> bool:
         """
         判断是否应当抑制 QQ 私聊的主动搭话：
-        如果用户此刻就在电脑前活跃（或正在忙碌），抑制手机 QQ 的主动打扰
+        若配置开启了在场避让，当用户在电脑前活跃时抑制手机 QQ 打扰；若关闭则允许手机 QQ 依然发起主动搭话。
         """
+        if not suppress_enabled:
+            return False
         user_id = str(user_id or "").strip()
         state = self._desktop_presence.get(user_id)
         if not state:

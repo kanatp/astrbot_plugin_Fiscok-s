@@ -309,9 +309,21 @@ server {
 
 ## 版本说明
 
+### v3.5（QQ 消息联动 Live2D 桌面端 DG-Lab 郊狼脉冲发生器 · 自定义高阶波形引擎）
+- **DG-Lab 郊狼（Coyote）情趣脉冲发生器双端联动**：
+  - 支持手机/电脑 QQ 端聊天消息实时同步至 Live2D 桌面端，直接触发桌面端现存的 DG-Lab 郊狼脉冲控制模块；
+  - **毫秒级 Server-Sent Events (SSE) 事件流**：新增 `GET /suzu/room/stream`，Live2D 桌面端仅需建立长连接即可获得 <5ms 超低延迟实时电击触发；
+  - **自定义高阶波形生成引擎（`core/coyote_waveforms.py`）**：
+    - 支持生成 25ms 精度 DG-Lab 原生关键帧时间轴（`customWave`）；
+    - 内置 7 大经典情绪预设：`heartbeat`（心跳漏拍）、`tease`（挑逗试探）、`punish_burst`（惩罚三连爆击）、`tide`（潮汐涌动）、`tremble`（微颤酥麻）、`climax_surge`（冲刺巅峰骤停）、`staircase`（阶梯递增）；
+    - 支持三角/正弦数学平滑曲线实时采样合成，支持对话中标签式触发 `[coyote:wave:预设名]`；
+    - 新增 `POST /suzu/coyote/wave` 实时自定义波形调试 API；
+  - **在场主动找话自由开关（`suppress_on_desktop_presence`）**：支持在电脑前依然让手机 QQ 发起主动找话并驱动电击；
+  - 编写了详尽的客户端对接文档：[live2d-coyote-qq-linkage.md](.trae/documents/live2d-coyote-qq-linkage.md)。
+
 ### v3.4（话题行进引擎 v2.0 · Live2D 聊天房多模态 · 全链路提示词动态装配 · 多模态主动搭话）
 - **多模态主动搭话闭环（Proactive Multi-modal Chat）**：
-  - 主动回复链路正式接入**表情包（Meme）**与 **AI 生图（Venice AI）**能力：机器人主动搭话时可自然甩出符合心情的可爱表情包，也可主动向对方分享自己随手画好的画作或眼前美景；
+  - 主动回复链路正式接入**表情包（Meme）**与 **AI 生图（Wiro）**能力：机器人主动搭话时可自然甩出符合心情的可爱表情包，也可主动向对方分享自己随手画好的画作或眼前美景；
   - 发送链路实现完全闭环：`_send_proactive` 自动解析出表情包、生图 prompt 与生活照，在文本气泡送达后依次调度后台生图、延时发送，绝不遗漏或卡壳。
 - **全链路提示词工程轻量化与动态装配（Prompt Slimming & Dynamic Assembly）**：
   - 彻底根治“提示词过长导致注意力稀释与中段迷失（Lost in the Middle）”痛点；
